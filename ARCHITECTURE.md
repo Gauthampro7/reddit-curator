@@ -183,8 +183,14 @@ Served via stdlib `http.server.ThreadingHTTPServer` bound strictly to `127.0.0.1
 ### Studio REST API Surface
 
 * `GET /`, `GET /static/<asset>`
-* `GET /api/status`, `GET /api/about` (serves `curator_data/philosophy.json` + live counts), `GET /api/presets`, `GET /api/presets/<name>`, `GET /api/snapshots`
-* `POST /api/generate`, `POST /api/upload-resume`, `POST /api/import-manifest` (validates and normalizes custom JSON preset/manifest uploads), `POST /api/mix`, `POST /api/audit`, `POST /api/diff`, `POST /api/sync` (supports offline dry-run preview when CDP is closed), `POST /api/rollback`, `POST /api/launch-browser`
+* `GET /api/status`, `GET /api/doctor` (live 9-check environment, CDP, auth & PDF diagnostics), `GET /api/about` (serves `curator_data/philosophy.json` + live counts), `GET /api/presets?source=all|builtin|custom`, `GET /api/presets/<name>`, `GET /api/snapshots`
+* `POST /api/generate`, `POST /api/upload-resume`, `POST /api/import-manifest` (validates and normalizes custom JSON preset/manifest uploads), `POST /api/mix`, `POST /api/audit`, `POST /api/rebalance` (deterministic greedy Golden Ratio auto-rebalance), `POST /api/presets/save` (slug-validated custom preset persistence with `409 PRESET_EXISTS` / `BUILTIN_PRESET_IMMUTABLE` guards), `POST /api/diff`, `POST /api/sync` (supports offline dry-run preview when CDP is closed), `POST /api/rollback`, `POST /api/launch-browser`
+
+### Error Envelope, Diagnostics & Atomic Persistence
+
+* **Standardized API Error Envelope:** Every non-2xx Studio API response returns `{ "ok": false, "error": "<message>", "code": "<MACHINE_CODE>", "hint": "<actionable recovery step>" }` (e.g., `PRESET_NOT_FOUND`, `PRESET_EXISTS`, `BUILTIN_PRESET_IMMUTABLE`, `CSRF_INVALID`, `CDP_UNAVAILABLE`), giving both the Web UI and `--agent` automation deterministic error handling.
+* **Structured Runtime Exceptions:** `CDPError` and `RedditAPIError` carry structured diagnostic metadata (status/method/endpoint/recovery hint) surfaced cleanly across CLI `doctor`, `--agent` JSON output, and Studio's System Doctor drawer.
+* **Atomic Writes:** Snapshot files (`.curator_snapshots/`) and saved custom presets (`custom_presets/<slug>.json`) are written via temporary files + `os.replace()` so interrupted writes never corrupt existing state.
 
 ---
 

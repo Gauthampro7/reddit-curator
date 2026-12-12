@@ -15,9 +15,9 @@
   * **3-Tier Local Resume Parser (`--from-resume`):** Parses `.pdf`, `.md`, `.txt`, and `.tex` locally (`pypdf` $\to$ Poppler `pdftotext` $\to$ built-in pure-Python `zlib`/CMap/kerning fallback) with section multipliers (`Skills`, `Projects`/`Research`, `Experience`, `Education`).
   * **Free-Text Query & Convex Preset Mixer (`--query`, `--mix`):** Synthesize or blend multiple presets via convex weights while preserving velocity balance.
 * **Velocity-Weighted Golden Ratio Optimizer (40 / 35 / 25):** Optimizes **expected daily impression share** across `aesthetic_leisure` (40%), `cognitive_curiosity` (35%), and `domain_priming` (25%), enforcing a $50\%$ single-subreddit dominance cap and routing high-velocity technical communities into Tier-2 private `custom_feeds`.
-* **Information Diet Health Auditor (`--audit`, `--audit-live`):** Computes Total Variation Drift $\Delta_{\text{GR}}$, Golden Ratio Fidelity Score ($0\text{–}100$), normalized Shannon domain entropy, Gini velocity concentration, and actionable rebalancing suggestions.
-* **Hardened CDP Runtime, Snapshots & Rollback:** Correlated WebSocket JSON-RPC, open-Shadow-DOM **Following** feed lock, full `/subreddits/mine/subscriber` pagination, rate-limit backoff, timestamped `.curator_snapshots/` backups, `--diff` previews, opt-in `--prune`, and 1-command `--rollback`.
-* **Local Web Studio (`studio` / `ui`):** Zero-build, dark-themed local dashboard on `127.0.0.1:8420` featuring **Easy Mode (default 3-step setup)**, **Advanced Mode (5-tab IR/graph lab)**, **Open Custom JSON** import, an **About & Philosophy** research explorer, and `Host`/`Origin`/CSRF/traversal security guards.
+* **Information Diet Health Auditor & Deterministic Auto-Rebalance (`--audit`, `--audit-live`, `--rebalance`):** Computes Total Variation Drift $\Delta_{\text{GR}}$, Golden Ratio Fidelity Score ($0\text{–}100$), normalized Shannon domain entropy, Gini velocity concentration, and applies greedy ontology-backed `add`/`swap`/`demote_to_custom_feed` rebalancing moves.
+* **Hardened CDP Runtime, Snapshots & Rollback:** Correlated WebSocket JSON-RPC, open-Shadow-DOM **Following** feed lock, full `/subreddits/mine/subscriber` pagination, rate-limit backoff, atomic timestamped `.curator_snapshots/` backups, `--diff` previews, opt-in `--prune`, and 1-command `--rollback`.
+* **Local Web Studio v2.1 (`studio` / `ui`):** Zero-build local dashboard on `127.0.0.1:8420` with **Dark/Light mode parity**, **Easy Mode (3-step setup)** & **Advanced Mode (5-tab IR/graph lab)**, **System Doctor drawer**, **1-Click Auto-Rebalance**, **Undo/Redo + Save Custom Preset**, **All / Built-in / Custom** preset filtering (17 built-in + 7 custom packs), **Structured Diff cards + Copy CLI Command**, **`?` Keyboard Shortcuts modal**, **Open Custom JSON** import, **About & Philosophy** explorer, and `Host`/`Origin`/CSRF/traversal security guards.
 
 ---
 
@@ -85,14 +85,19 @@ Log in to Reddit in that browser window once.
 ### 5. Apply a Curated Preset or Generate One Automatically
 
 ```bash
-# List all 17 built-in domain presets (or filter with --query)
+# List all 17 built-in domain presets (or include the 7 custom packs / filter with --query)
 python3 reddit_curator.py --list-presets
+python3 reddit_curator.py --list-presets --include-custom
 python3 reddit_curator.py --list-presets --query rust
 
-# Inspect a preset, compare two presets side-by-side, or validate a manifest
+# Inspect, validate, or deterministically auto-rebalance a preset toward its Golden Ratio
 python3 reddit_curator.py --preset-info systems_engineering
 python3 reddit_curator.py --compare-presets systems_engineering,rust_and_compilers
 python3 reddit_curator.py --preset systems_engineering --validate
+python3 reddit_curator.py --preset academic_research_epistemology --rebalance --output rebalanced.json
+
+# Generate shell completions (bash, zsh, or fish)
+python3 reddit_curator.py --completions bash
 
 # Export normalized preset JSON without syncing
 python3 reddit_curator.py --preset systems_engineering --output out.json
@@ -181,11 +186,14 @@ Every preset in [`presets/`](presets/) is validated against [`manifest.example.j
 | :--- | :--- | :--- | :--- |
 | `--port` | `int` | `9222` | Chrome DevTools Protocol remote debugging port. |
 | `--manifest` | `Path` | — | Path to a custom v1/v2 manifest JSON file. |
-| `--preset` | `str` | — | Load a built-in preset by name from `presets/`. |
+| `--preset` | `str` | — | Load a built-in preset from `presets/` (falls back to `custom_presets/<key>.json`). |
 | `--list-presets` | `bool` | `false` | Print all available presets (optionally filtered by `--query`) and exit. |
+| `--include-custom` | `bool` | `false` | Include user-saved packs from `custom_presets/` in `--list-presets` output. |
 | `--preset-info` | `str` | — | Display full subreddits, custom feeds, and Diet Health audit for a preset. |
 | `--compare-presets` | `str` | — | Compare two comma-separated presets (`A,B`) side-by-side. |
 | `--validate` | `bool` | `false` | Validate `--manifest` or `--preset` schema and Diet Health. |
+| `--rebalance` | `bool` | `false` | Deterministically auto-rebalance the selected or generated manifest toward its target Golden Ratio. |
+| `--completions` | `str` | — | Print shell completion script for `bash`, `zsh`, or `fish` and exit. |
 | `--version` | `bool` | — | Show package version and exit. |
 | `--one-shot` | `bool` | `false` | Execute full snapshot, subscription sync, custom feed upsert, and Following lock. |
 | `--agent` | `bool` | `false` | Suppress logs and emit structured JSON to `stdout`. |
@@ -222,7 +230,7 @@ Every preset in [`presets/`](presets/) is validated against [`manifest.example.j
 Evaluators can inspect the entire methodology, curation engine, Web Studio UI, and automated test suite completely offline with no Reddit credentials or live browser required:
 
 ```bash
-# 1. Run the full offline unit & integration test suite (zero external test runner required)
+# 1. Run the full offline unit & integration test suite (189 tests, zero external test runner required)
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
 
 # 2. Explore all 17 built-in presets and run an offline Golden Ratio / entropy audit

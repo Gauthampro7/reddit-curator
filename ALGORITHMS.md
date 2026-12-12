@@ -213,6 +213,15 @@ $$G(X) = \frac{\sum_{i=1}^{n} (2i - n - 1)\,v_{(i)}}{n \sum_{i=1}^{n} v_{(i)}} \
 
 Given preset blend specification $\{(M_i, w_i)\}_{i=1}^m$ with normalized convex weights $\sum_i w_i = 1$, candidate subreddits across the union of presets and their `related_subreddits` neighbors are scored by convex rank + graph proximity and re-optimized through `GoldenRatioOptimizer` to produce a new velocity-balanced manifest.
 
+### 9.3 Deterministic Greedy Auto-Rebalance (`rebalance_manifest()` in `rcurator/analytics.py`)
+
+Given an existing manifest $M$, target ratio $\tau = (\tau_{\text{aes}}, \tau_{\text{cog}}, \tau_{\text{dom}})$, and move budget `max_swaps` (default $4$, capped at $20$), `rebalance_manifest()` iteratively improves Golden Ratio fidelity and composite health without mutating the input:
+
+1. **Dominance Detection ($>25\%$ Cap):** Identifies any Tier-1 subreddit whose daily velocity share $v_s / V(X) > 0.25$ and evaluates `demote_to_custom_feed` (moving $s$ into a Tier-2 private custom feed while preserving pillar non-emptiness) or a 1-for-1 `swap` with a lower-velocity ontology peer.
+2. **Pillar Drift Minimization:** Computes signed velocity drift $P_{v, c}(X) - \tau_c$ across all three pillars and enumerates ontology-backed `add`, `swap`, and `demote_to_custom_feed` candidate moves targeting under-represented pillars or over-represented high-velocity outliers.
+3. **Domain Affinity & Invariants:** Candidate replacements are ranked by domain overlap with the manifest's active domains, signal density $\rho_s$, and velocity fit. No move may duplicate a subreddit or empty any active pillar.
+4. **Strict Monotonicity:** At each step ($1 \dots \text{max\_swaps}$), the algorithm commits only the single best move that strictly improves `(composite_health_score, -golden_ratio_drift)`; if no move strictly improves the diet, it terminates early and returns `{ manifest, before, after, swaps, delta_health, delta_drift }`.
+
 ---
 
 ## 10. Worked End-to-End Example

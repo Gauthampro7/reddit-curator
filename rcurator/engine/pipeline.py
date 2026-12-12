@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import threading
 from typing import Any, Sequence
 
 from rcurator.engine.explain import build_manifest_with_provenance
@@ -10,6 +12,8 @@ from rcurator.engine.lexical import LexicalScorer
 from rcurator.engine.ontology import (
     OntologyRepository,
     SubredditRecord,
+    _safe_finite_float,
+    _safe_nonneg_int,
     tokenize_technical_text,
 )
 from rcurator.engine.optimizer import GoldenRatioOptimizer
@@ -57,7 +61,7 @@ def _build_online_records(
             continue
         if bool(raw.get("over18", False)):
             continue
-        subs = int(raw.get("subscribers", 0) or 0)
+        subs = _safe_nonneg_int(raw.get("subscribers"), 0)
         if subs < MIN_ONLINE_SUBSCRIBERS:
             continue
 
@@ -84,11 +88,13 @@ def _build_online_records(
             )
         ]
         kw = tuple(dict.fromkeys(tokens))[:12]
-        est_vel = float(
-            raw.get("estimated_daily_posts")
-            or min(60.0, max(5.0, subs / 5000.0))
+        default_vel = min(60.0, max(5.0, subs / 5000.0))
+        est_vel = _safe_finite_float(
+            raw.get("estimated_daily_posts"), default_vel, min_val=0.5
         )
-        sig_density = float(raw.get("signal_density") or 0.76)
+        sig_density = _safe_finite_float(
+            raw.get("signal_density"), 0.76, min_val=0.1, max_val=1.0
+        )
 
         extra.append(
             SubredditRecord(
@@ -114,6 +120,7 @@ class AutoPresetGenerator:
 
     def __init__(self, ontology: OntologyRepository | None = None) -> None:
         self.ontology = ontology or OntologyRepository.load()
+        self._lock = threading.RLock()
         self._base_lexical_scorer: LexicalScorer | None = None
         self._base_ppr_scorer: BipartitePPRScorer | None = None
         self._base_optimizer: GoldenRatioOptimizer | None = None
@@ -122,15 +129,16 @@ class AutoPresetGenerator:
         self,
     ) -> tuple[LexicalScorer, BipartitePPRScorer, GoldenRatioOptimizer]:
         """Lazily build and cache immutable base-ontology index, graph, and optimizer."""
-        if self._base_lexical_scorer is None:
-            self._base_lexical_scorer = LexicalScorer(self.ontology)
-        if self._base_ppr_scorer is None:
-            self._base_ppr_scorer = BipartitePPRScorer(
-                self.ontology, self._base_lexical_scorer
-            )
-        if self._base_optimizer is None:
-            self._base_optimizer = GoldenRatioOptimizer(self.ontology)
-        return self._base_lexical_scorer, self._base_ppr_scorer, self._base_optimizer
+        with self._lock:
+            if self._base_lexical_scorer is None:
+                self._base_lexical_scorer = LexicalScorer(self.ontology)
+            if self._base_ppr_scorer is None:
+                self._base_ppr_scorer = BipartitePPRScorer(
+                    self.ontology, self._base_lexical_scorer
+                )
+            if self._base_optimizer is None:
+                self._base_optimizer = GoldenRatioOptimizer(self.ontology)
+            return self._base_lexical_scorer, self._base_ppr_scorer, self._base_optimizer
 
     def generate(
         self,
@@ -140,6 +148,7 @@ class AutoPresetGenerator:
         tier1_count: int = 18,
         online_candidates: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        warnings: list[str] = []
         extra_records = _build_online_records(online_candidates, self.ontology)
         if extra_records:
             working_ont = self.ontology.extend_with(extra_records)
@@ -150,9 +159,43 @@ class AutoPresetGenerator:
             working_ont = self.ontology
             lexical_scorer, ppr_scorer, optimizer = self._get_base_components()
 
-        norm_evidences = _normalize_evidences(evidences, working_ont.known_phrases)
+        if isinstance(target_ratio, (tuple, list)) and len(target_ratio) == 3:
+            try:
+                raw_r = [float(x) for x in target_ratio]
+                if all(math.isfinite(x) for x in raw_r):
+                    if any(x < 0.0 for x in raw_r):
+                        warnings.append(
+                            "Negative target_ratio values were clamped to 0 before normalization."
+                        )
+                    if sum(max(0.0, x) for x in raw_r) <= 0.0:
+                        warnings.append(
+                            "Zero-sum target_ratio fell back to default Golden Ratio (40/35/25)."
+                        )
+            except (TypeError, ValueError):
+                pass
+
+        if not isinstance(tier1_count, bool):
+            try:
+                if int(tier1_count) > len(working_ont):
+                    warnings.append(
+                        f"Requested tier1_count ({tier1_count}) exceeds ontology size ({len(working_ont)}); clamped to {len(working_ont)}."
+                    )
+            except (TypeError, ValueError):
+                pass
+
+        norm_evidences = _normalize_evidences(evidences or (), working_ont.known_phrases)
         lexical_res = lexical_scorer.score(norm_evidences)
         graph_res = ppr_scorer.score(lexical_res)
+        if graph_res.cold_start:
+            if evidences:
+                warnings.append(
+                    "Input signals matched no ontology concepts; used cold-start quality prior."
+                )
+            else:
+                warnings.append(
+                    "No input signals provided; used cold-start quality prior."
+                )
+
         opt_res = optimizer.optimize(
             fused_relevance=graph_res.fused_relevance,
             lexical_scores=lexical_res.lexical_scores,
@@ -178,4 +221,5 @@ class AutoPresetGenerator:
             graph_res=graph_res,
             name=name,
             description=description,
+            warnings=warnings,
         )

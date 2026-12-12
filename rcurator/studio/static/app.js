@@ -45,12 +45,17 @@
     aboutReturnFocusEl: null,
     status: null,
     presets: [],
+    presetsLoaded: false,
+    presetsError: null,
+    presetLoadSeq: 0,
+    loadingPresetId: null,
     activePresetId: null,
     activeManifest: null,
     originalManifest: null,
     excludedSubs: new Set(),
     resumeEvidences: [],
     resumeFilename: "",
+    resumeUploading: false,
     mixerWeights: {},
     lastAudit: null,
     easyCategory: "all",
@@ -60,6 +65,17 @@
     confirmResolver: null,
     confirmReturnFocusEl: null,
   };
+
+  class StudioApiError extends Error {
+    constructor(message, { status = 0, code = "", hint = "", payload = null } = {}) {
+      super(String(message || "Unknown error"));
+      this.name = "StudioApiError";
+      this.status = status;
+      this.code = code;
+      this.hint = hint;
+      this.payload = payload;
+    }
+  }
 
   function isSafeHttpsUrl(raw) {
     if (typeof raw !== "string" || !raw.trim()) return false;
@@ -131,6 +147,15 @@
   function showToast(message, kind = "ok") {
     const rack = document.getElementById("toast-rack");
     if (!rack) return;
+    const rawText = String(message || "");
+    const safeText = rawText.length > 260 ? `${rawText.slice(0, 257)}...` : rawText;
+    while (rack._children ? rack._children.length >= 4 : rack.childNodes && rack.childNodes.length >= 4) {
+      if (rack.firstChild) {
+        rack.removeChild(rack.firstChild);
+      } else {
+        break;
+      }
+    }
     let timerId = null;
     const dismiss = () => {
       if (timerId !== null) {
@@ -139,8 +164,8 @@
       }
       if (toast.parentNode) toast.parentNode.removeChild(toast);
     };
-    const toast = el("div", { class: `toast toast-${kind}`, role: "status" }, [
-      el("span", { text: message }),
+    const toast = el("div", { class: `toast toast-${kind}`, role: kind === "err" ? "alert" : "status" }, [
+      el("span", { class: "toast-text", text: safeText }),
       el("button", {
         type: "button",
         class: "toast-close",
@@ -150,23 +175,74 @@
       }),
     ]);
     rack.appendChild(toast);
-    const delay = kind === "err" || kind === "warn" ? 5500 : 3800;
+    const delay = kind === "err" || kind === "warn" ? 6000 : 3800;
     timerId = window.setTimeout(dismiss, delay);
   }
 
-  function formatFriendlyError(rawMessage) {
-    const msg = String(rawMessage || "Unknown error");
+  function buildEmptyState(title, desc, actions = []) {
+    const nodes = [
+      el("div", { class: "empty-state-title", text: title }),
+      desc ? el("div", { class: "empty-state-desc", text: desc }) : null,
+    ];
+    const validActions = (actions || []).filter(Boolean);
+    if (validActions.length > 0) {
+      nodes.push(el("div", { class: "summary-card-actions" }, validActions));
+    }
+    return el("div", { class: "empty-state" }, nodes);
+  }
+
+  function formatFriendlyError(errOrMessage) {
+    const isObj = errOrMessage && typeof errOrMessage === "object";
+    const rawMsg = isObj ? errOrMessage.message || errOrMessage.error || "Unknown error" : errOrMessage;
+    const msg = String(rawMsg || "Unknown error").trim();
+    const backendHint = isObj && typeof errOrMessage.hint === "string" ? errOrMessage.hint.trim() : "";
+    const code = isObj && typeof errOrMessage.code === "string" ? errOrMessage.code.trim() : "";
+
+    if (backendHint) {
+      if (msg.toLowerCase().includes(backendHint.toLowerCase())) {
+        return msg;
+      }
+      return `${msg} — Hint: ${backendHint}`;
+    }
+
     const lower = msg.toLowerCase();
-    if (lower.includes("cdp") || lower.includes("9222") || lower.includes("debug port") || lower.includes("econnrefused")) {
-      return `${msg} — Hint: click "Open Reddit Browser" first so the debugging port is reachable.`;
+    if (code === "OPERATION_IN_PROGRESS") {
+      return `${msg} — Hint: wait for the active operation to complete, then retry.`;
+    }
+    if (code === "GITHUB_RATE_LIMITED" || (lower.includes("github") && (lower.includes("404") || lower.includes("rate limit")))) {
+      return `${msg} — Hint: verify the GitHub username or add an optional GitHub token.`;
+    }
+    if (
+      code === "CDP_UNAVAILABLE" ||
+      lower.includes("cdp") ||
+      lower.includes("9222") ||
+      lower.includes("debug port") ||
+      lower.includes("econnrefused") ||
+      lower.includes("connection refused")
+    ) {
+      return `${msg} — Hint: click "Open Reddit Browser" first so the debugging port is reachable, or use Preview/Dry-Run offline.`;
     }
     if (lower.includes("not signed in") || lower.includes("login") || lower.includes("authenticated") || lower.includes("401") || lower.includes("403")) {
       return `${msg} — Hint: sign in to your Reddit account inside the debug browser window, then click Check Connection.`;
     }
-    if (lower.includes("github") && (lower.includes("404") || lower.includes("rate limit"))) {
-      return `${msg} — Hint: verify the GitHub username or add an optional GitHub token.`;
-    }
     return msg;
+  }
+
+  function isCdpOrAuthError(err) {
+    if (!err) return false;
+    const code = typeof err === "object" && err.code ? String(err.code) : "";
+    if (code === "CDP_UNAVAILABLE" || code === "BROWSER_NOT_FOUND") return true;
+    const lower = String(err.message || err || "").toLowerCase();
+    return (
+      lower.includes("cdp") ||
+      lower.includes("debug port") ||
+      lower.includes("9222") ||
+      lower.includes("connection refused") ||
+      lower.includes("not signed in") ||
+      lower.includes("logged into") ||
+      lower.includes("authenticated") ||
+      lower.includes("reddit tab")
+    );
   }
 
   async function withButtonBusy(btnOrId, busyText, fn) {
@@ -174,14 +250,41 @@
     if (!btn) {
       return await fn();
     }
+    if (btn.getAttribute("aria-busy") === "true") {
+      return undefined;
+    }
     const origText = btn.textContent;
     btn.disabled = true;
+    btn.classList.add("is-busy");
+    btn.setAttribute("aria-busy", "true");
     if (busyText) btn.textContent = busyText;
     try {
       return await fn();
     } finally {
       btn.disabled = false;
+      btn.classList.remove("is-busy");
+      btn.removeAttribute("aria-busy");
       btn.textContent = origText;
+    }
+  }
+
+  function applyTheme(theme) {
+    const normalized = theme === "dark" ? "dark" : "light";
+    if (document.documentElement && typeof document.documentElement.setAttribute === "function") {
+      document.documentElement.setAttribute("data-theme", normalized);
+    }
+    if (document.body && document.body.classList) {
+      document.body.classList.toggle("theme-dark", normalized === "dark");
+    }
+    const toggleBtn = document.getElementById("btn-theme-toggle");
+    if (toggleBtn) {
+      toggleBtn.textContent = normalized === "dark" ? "Light Mode" : "Dark Mode";
+      toggleBtn.setAttribute("aria-pressed", normalized === "dark" ? "true" : "false");
+    }
+    try {
+      localStorage.setItem("rcurator.theme", normalized);
+    } catch (_) {
+      // Ignore storage restriction.
     }
   }
 
@@ -238,23 +341,53 @@
     return /^[A-Za-z0-9_]{2,21}$/.test(name);
   }
 
+  function buildApiError(data, status) {
+    const payload = data && typeof data === "object" ? data : {};
+    const message = payload.error || `HTTP ${status}`;
+    return new StudioApiError(message, {
+      status,
+      code: typeof payload.code === "string" ? payload.code : "",
+      hint: typeof payload.hint === "string" ? payload.hint : "",
+      payload,
+    });
+  }
+
+  function isCsrfError(err) {
+    if (!err || err.status !== 403) return false;
+    if (err.code === "INVALID_CSRF") return true;
+    const msg = String(err.message || "").toLowerCase();
+    return msg.includes("x-curator-token") || msg.includes("csrf");
+  }
+
+  async function safeFetch(path, opts) {
+    try {
+      return await fetch(path, opts);
+    } catch (_) {
+      throw new StudioApiError("Could not reach the local Web Studio server.", {
+        status: 0,
+        code: "NETWORK_ERROR",
+        hint: "Verify that 'reddit-curator studio' is still running in your terminal, then retry.",
+      });
+    }
+  }
+
   async function apiGet(path) {
-    const res = await fetch(path, {
+    const res = await safeFetch(path, {
       method: "GET",
       headers: { Accept: "application/json" },
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
+      throw buildApiError(data, res.status);
     }
     return data;
   }
 
-  async function apiPost(path, bodyObj) {
+  async function apiPost(path, bodyObj, _retriedCsrf = false) {
     if (!state.csrfToken) {
       await refreshStatus(false);
     }
-    const res = await fetch(path, {
+    const res = await safeFetch(path, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -265,17 +398,25 @@
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
+      const apiErr = buildApiError(data, res.status);
+      if (!_retriedCsrf && isCsrfError(apiErr)) {
+        state.csrfToken = "";
+        await refreshStatus(false);
+        if (state.csrfToken) {
+          return apiPost(path, bodyObj, true);
+        }
+      }
+      throw apiErr;
     }
     return data;
   }
 
-  async function apiUploadRaw(path, file) {
+  async function apiUploadRaw(path, file, _retriedCsrf = false) {
     if (!state.csrfToken) {
       await refreshStatus(false);
     }
     const buf = await file.arrayBuffer();
-    const res = await fetch(path, {
+    const res = await safeFetch(path, {
       method: "POST",
       headers: {
         "Content-Type": file.type || "application/octet-stream",
@@ -286,7 +427,15 @@
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
+      const apiErr = buildApiError(data, res.status);
+      if (!_retriedCsrf && isCsrfError(apiErr)) {
+        state.csrfToken = "";
+        await refreshStatus(false);
+        if (state.csrfToken) {
+          return apiUploadRaw(path, file, true);
+        }
+      }
+      throw apiErr;
     }
     return data;
   }
@@ -368,9 +517,19 @@
       easyBanner.className = "easy-banner hidden";
       clearNode(easyBanner);
     }
+    const importBanner = document.getElementById("easy-import-feedback");
+    if (importBanner) {
+      importBanner.className = "easy-banner hidden";
+      clearNode(importBanner);
+    }
+    const analyticsBanner = document.getElementById("analytics-status-banner");
+    if (analyticsBanner) {
+      analyticsBanner.className = "easy-banner hidden";
+      clearNode(analyticsBanner);
+    }
     const diffBox = document.getElementById("diff-preview-box");
     if (diffBox) {
-      clearNode(diffBox);
+      renderConsoleDiffEmptyState(diffBox);
     }
   }
 
@@ -380,6 +539,52 @@
     const copyBtn = document.getElementById("easy-btn-copy-json");
     if (expBtn) expBtn.disabled = !hasManifest;
     if (copyBtn) copyBtn.disabled = !hasManifest;
+  }
+
+  function updateEasyReadiness() {
+    const m = getEffectiveManifest();
+    const s = state.status;
+    const isConnected = Boolean(s && (s.mode === "connected" || (s.authenticated && s.username)));
+    const isCdpOnly = Boolean(!isConnected && s && (s.mode === "cdp_unauthenticated" || s.cdp_connected));
+
+    const easyNote = document.getElementById("easy-apply-readiness");
+    if (easyNote) {
+      if (!m) {
+        easyNote.textContent = "Step 1 needed: pick a topic pack or open a custom JSON file first.";
+      } else if (isConnected) {
+        easyNote.textContent = `Ready to apply "${m.name || "Custom Pack"}" to u/${s.username} (a rollback snapshot will be saved first).`;
+      } else if (isCdpOnly) {
+        easyNote.textContent = "Browser is open — sign in on reddit.com and click Check Connection to apply live, or use Preview Changes offline right now.";
+      } else {
+        easyNote.textContent = "Offline Preview works immediately without login. To apply live, open Reddit Browser in Step 2 first.";
+      }
+    }
+
+    const consoleNote = document.getElementById("console-sync-readiness");
+    if (consoleNote) {
+      if (!m) {
+        consoleNote.textContent = "No active manifest yet — load a preset from Gallery, generate in Lab, or Open JSON.";
+      } else if (isConnected) {
+        consoleNote.textContent = `Active manifest "${m.name || "Untitled"}" ready for Live Diff, Dry-Run, or One-Shot Sync (u/${s.username}).`;
+      } else if (isCdpOnly) {
+        consoleNote.textContent = `Active manifest "${m.name || "Untitled"}" · Browser open (sign in to Reddit for Live Sync; Offline Preview & Dry-Run work now).`;
+      } else {
+        consoleNote.textContent = `Active manifest "${m.name || "Untitled"}" · CDP offline (Dry-Run Sync & Offline Diff Preview work without login).`;
+      }
+    }
+  }
+
+  function updateLabDiscoverHint() {
+    const hintEl = document.getElementById("lab-discover-hint");
+    if (!hintEl) return;
+    const s = state.status;
+    if (s && (s.mode === "connected" || (s.authenticated && s.username))) {
+      hintEl.textContent = `Reddit session active (u/${s.username}) — online subreddit discovery is available when keywords are entered.`;
+    } else if (s && (s.mode === "cdp_unauthenticated" || s.cdp_connected)) {
+      hintEl.textContent = "Browser open but not signed in to Reddit — online discovery will be skipped and offline curation will run instead.";
+    } else {
+      hintEl.textContent = "CDP is offline — leaving this unchecked runs 100% offline. If checked while offline, curation still completes with a warning.";
+    }
   }
 
   function setActiveManifest(manifest, resetExcluded = true, presetId = null, saveOriginal = true) {
@@ -395,6 +600,7 @@
     updateActiveBar();
     updateEasySelectedBadge();
     updateEasyExportButtons();
+    updateEasyReadiness();
     renderEasyPresets();
     renderPresetGallery();
     renderEasyPresetPreview();
@@ -453,10 +659,21 @@
     container.appendChild(
       el("div", { class: "easy-preview-head" }, [
         el("strong", { text: `${m.name || "Custom Pack"} — 3-Pillar Diet Breakdown` }),
-        el("span", {
-          class: "meta-line",
-          text: `Target impression ratio: ${aesPct}% Leisure · ${cogPct}% Curiosity · ${domPct}% Domain`,
-        }),
+        el("div", { class: "easy-preview-actions" }, [
+          el("span", {
+            class: "meta-line",
+            text: `Target impression ratio: ${aesPct}% Leisure · ${cogPct}% Curiosity · ${domPct}% Domain`,
+          }),
+          el("button", {
+            type: "button",
+            class: "btn btn-ghost btn-xs",
+            text: "Customize in Inspector →",
+            onclick: () => {
+              setUiMode("advanced");
+              switchTab("inspector");
+            },
+          }),
+        ]),
       ])
     );
 
@@ -560,14 +777,51 @@
     }
   }
 
+  function showImportFeedback(message, kind = "err", hint = "") {
+    const box = document.getElementById("easy-import-feedback");
+    if (!box) return;
+    clearNode(box);
+    box.className = `easy-banner ${kind}`;
+    const dismissBtn = el("button", {
+      type: "button",
+      class: "btn btn-ghost btn-xs",
+      text: "Dismiss",
+      onclick: () => {
+        box.className = "easy-banner hidden";
+        clearNode(box);
+      },
+    });
+    box.appendChild(
+      el("div", { class: "banner-row" }, [
+        el("strong", { text: message }),
+        dismissBtn,
+      ])
+    );
+    if (hint) {
+      box.appendChild(el("div", { class: "meta-line", text: hint }));
+    }
+  }
+
   async function handleImportManifestFile(file) {
     if (!file) return;
+    const schemaHint =
+      'Expected a JSON object with at least one non-empty array: "anchor_subreddits", "domain_priming_subreddits", or "custom_feeds".';
     if (file.name && !file.name.toLowerCase().endsWith(".json")) {
-      showToast("Please select or drop a .json manifest file.", "err");
+      const msg = "Please select or drop a .json manifest file.";
+      showImportFeedback(msg, "err", schemaHint);
+      showToast(msg, "err");
+      return;
+    }
+    if (file.size === 0) {
+      const msg = "Selected JSON file is empty.";
+      showImportFeedback(msg, "err", schemaHint);
+      showToast(msg, "err");
       return;
     }
     if (file.size > 8 * 1024 * 1024) {
-      showToast("Manifest JSON exceeds 8 MB limit.", "err");
+      const msg = "Manifest JSON exceeds 8 MB limit.";
+      showImportFeedback(msg, "err");
+      showToast(msg, "err");
       return;
     }
     let parsed;
@@ -575,31 +829,62 @@
       const text = await file.text();
       parsed = JSON.parse(text);
     } catch (err) {
-      showToast(`Invalid JSON file: ${err.message}`, "err");
+      const msg = `Invalid JSON file: ${err.message}`;
+      showImportFeedback(msg, "err", "Check for missing quotes, trailing commas, or truncated JSON, then re-open the file.");
+      showToast(msg, "err");
       return;
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      showToast("Manifest file must contain a JSON object.", "err");
+      const msg = "Manifest file must contain a JSON object.";
+      showImportFeedback(msg, "err", schemaHint);
+      showToast(msg, "err");
       return;
     }
-    try {
-      const res = await apiPost("/api/import-manifest", {
-        manifest: parsed,
-        filename: file.name || "custom_manifest.json",
-      });
-      if (res.manifest) {
-        setActiveManifest(res.manifest, true, null, true);
-        if (res.audit) {
-          state.lastAudit = res.audit;
-          renderAnalytics(res.audit);
-          renderInspector();
-        } else {
-          await auditActiveManifest();
+    const triggerBtnId = state.uiMode === "easy" ? "easy-btn-import-json" : "btn-import-manifest";
+    await withButtonBusy(triggerBtnId, "Opening...", async () => {
+      try {
+        const res = await apiPost("/api/import-manifest", {
+          manifest: parsed,
+          filename: file.name || "custom_manifest.json",
+        });
+        if (res.manifest) {
+          setActiveManifest(res.manifest, true, null, true);
+          if (res.audit) {
+            state.lastAudit = res.audit;
+            renderAnalytics(res.audit);
+            renderInspector();
+          } else {
+            await auditActiveManifest(true);
+          }
+          const importWarnings = Array.isArray(res.warnings) ? res.warnings : [];
+          if (importWarnings.length > 0) {
+            showImportFeedback(
+              `Opened "${res.manifest.name || file.name}" with warnings`,
+              "warn",
+              importWarnings.join(" · ")
+            );
+            showToast(`Opened custom JSON with warnings`, "warn");
+          } else {
+            showToast(`Opened custom JSON: ${res.manifest.name || file.name}`);
+          }
         }
-        showToast(`Opened custom JSON: ${res.manifest.name || file.name}`);
+      } catch (err) {
+        const friendly = formatFriendlyError(err);
+        showImportFeedback(`Import failed: ${friendly}`, "err", err && err.hint ? "" : schemaHint);
+        showToast(`Import failed: ${friendly}`, "err");
       }
-    } catch (err) {
-      showToast(`Import failed: ${err.message}`, "err");
+    });
+  }
+
+  function setCdpPortError(message = "") {
+    const input = document.getElementById("input-cdp-port");
+    const errEl = document.getElementById("console-cdp-port-error");
+    if (input) {
+      input.classList.toggle("input-invalid", Boolean(message));
+    }
+    if (errEl) {
+      errEl.textContent = message;
+      errEl.classList.toggle("hidden", !message);
     }
   }
 
@@ -608,12 +893,17 @@
     if (!input) return 9222;
     const raw = String(input.value ?? "").trim();
     if (!raw || !/^\d+$/.test(raw)) {
-      throw new Error("CDP port must be an integer between 1024 and 65535.");
+      const msg = "CDP port must be an integer between 1024 and 65535.";
+      setCdpPortError(msg);
+      throw new Error(msg);
     }
     const parsed = Number(raw);
     if (!Number.isInteger(parsed) || parsed < 1024 || parsed > 65535) {
-      throw new Error("CDP port must be an integer between 1024 and 65535.");
+      const msg = "CDP port must be an integer between 1024 and 65535.";
+      setCdpPortError(msg);
+      throw new Error(msg);
     }
+    setCdpPortError("");
     return parsed;
   }
 
@@ -703,6 +993,8 @@
       }
 
       updateEasyConnectionStatus(status);
+      updateEasyReadiness();
+      updateLabDiscoverHint();
 
       const browserSelect = document.getElementById("select-browser");
       if (browserSelect && Array.isArray(status.browsers)) {
@@ -718,9 +1010,28 @@
         }
         browserSelect.value = prev;
       }
+      return status;
     } catch (err) {
-      showToast(`Status error: ${err.message}`, "err");
+      showToast(`Status error: ${formatFriendlyError(err)}`, "err");
+      return null;
     }
+  }
+
+  async function refreshStatusWithToast(btnId, busyText) {
+    await withButtonBusy(btnId, busyText, async () => {
+      const status = await refreshStatus(true);
+      if (!status) return;
+      if (status.authenticated && status.username) {
+        showToast(`Connected to Reddit as u/${status.username}`, "ok");
+      } else if (status.cdp_connected) {
+        showToast(`Browser open on port ${status.cdp_port || 9222} — sign in on reddit.com, then re-check.`, "warn");
+      } else {
+        showToast(
+          status.status_hint || `Browser CDP is offline on port ${status.cdp_port || 9222} — click Open Reddit Browser first.`,
+          "warn"
+        );
+      }
+    });
   }
 
   function updateTargetRatioBadges() {
@@ -785,6 +1096,7 @@
       sCog.value = "35";
       sDom.value = "25";
       updateLabels();
+      showToast("Reset Golden Ratio target to 40 / 35 / 25", "info");
     });
 
     updateLabels();
@@ -805,17 +1117,18 @@
       statusEl.textContent = message;
       fileInput.value = "";
       if (clearBtn) clearBtn.classList.add("hidden");
+      updateLabSourceStatus();
     }
 
     if (clearBtn) {
       clearBtn.addEventListener("click", () => {
         resetResumeState();
-        showToast("Cleared resume signals");
+        showToast("Cleared resume signals", "info");
       });
     }
 
     async function handleFile(file) {
-      if (!file) return;
+      if (!file || state.resumeUploading) return;
       const fileName = String(file.name || "resume.pdf");
       const dotIdx = fileName.lastIndexOf(".");
       const ext = dotIdx >= 0 ? fileName.slice(dotIdx).toLowerCase() : "";
@@ -838,6 +1151,9 @@
         return;
       }
 
+      state.resumeUploading = true;
+      dropzone.classList.add("is-busy");
+      dropzone.setAttribute("aria-busy", "true");
       statusEl.textContent = `Parsing ${fileName} in memory...`;
       try {
         const res = await apiUploadRaw("/api/upload-resume", file);
@@ -851,11 +1167,16 @@
           );
         }
         if (clearBtn) clearBtn.classList.remove("hidden");
+        updateLabSourceStatus();
         showToast(`Extracted ${res.evidences_count || 0} resume signals`);
       } catch (err) {
-        resetResumeState(`Upload failed: ${err.message}`);
-        showToast(`Resume error: ${err.message}`, "err");
+        const friendly = formatFriendlyError(err);
+        resetResumeState(`Upload failed: ${friendly}`);
+        showToast(`Resume error: ${friendly}`, "err");
       } finally {
+        state.resumeUploading = false;
+        dropzone.classList.remove("is-busy");
+        dropzone.removeAttribute("aria-busy");
         fileInput.value = "";
       }
     }
@@ -887,77 +1208,308 @@
     });
   }
 
+  function updateLabSourceStatus() {
+    const statusEl = document.getElementById("lab-source-status");
+    if (!statusEl) return;
+    clearNode(statusEl);
+
+    const gh = (document.getElementById("input-github-user")?.value || "").trim();
+    const ws = (document.getElementById("input-workspace")?.value || "").trim();
+    const q = (document.getElementById("input-query")?.value || "").trim();
+    const resumeCount = Array.isArray(state.resumeEvidences) ? state.resumeEvidences.length : 0;
+
+    const armed = [];
+    if (gh) armed.push(`GitHub (@${gh})`);
+    if (ws) armed.push("Local Workspace");
+    if (resumeCount > 0) armed.push(`Resume (${resumeCount} terms)`);
+    if (q) armed.push("Keywords");
+
+    statusEl.className = `source-readiness-bar${armed.length > 0 ? " has-sources" : ""}`;
+    statusEl.appendChild(el("span", { class: "readiness-dot", "aria-hidden": "true" }));
+
+    if (armed.length === 0) {
+      statusEl.appendChild(
+        el("span", {
+          text: "Add a GitHub username, workspace path, resume, or keywords above — then click Generate.",
+        })
+      );
+      return;
+    }
+
+    statusEl.appendChild(el("strong", { text: "Ready to process:" }));
+    for (const label of armed) {
+      statusEl.appendChild(el("span", { class: "chip", text: label }));
+    }
+    statusEl.appendChild(
+      el("span", { class: "meta-line", text: "Press Enter or click Generate Personalized Preset." })
+    );
+  }
+
+  function renderProgressTracker(trackerEl, titleText, steps) {
+    if (!trackerEl) return;
+    clearNode(trackerEl);
+    trackerEl.classList.remove("hidden");
+    trackerEl.appendChild(
+      el("div", { class: "progress-tracker-head" }, [
+        el("span", { text: titleText }),
+      ])
+    );
+    const list = el("div", { class: "progress-steps" });
+    for (const step of steps) {
+      const stateCls =
+        step.status === "done"
+          ? " is-done"
+          : step.status === "active"
+            ? " is-active"
+            : step.status === "error"
+              ? " is-error"
+              : "";
+      const iconText = step.status === "done" ? "✓" : step.status === "error" ? "✕" : "";
+      list.appendChild(
+        el("div", { class: `progress-step${stateCls}` }, [
+          el("span", { class: "progress-step-icon", text: iconText }),
+          el("span", { text: step.label }),
+        ])
+      );
+    }
+    trackerEl.appendChild(list);
+  }
+
   // --- Generate Auto-Curation ---
   async function handleGenerate() {
     const btn = document.getElementById("btn-generate");
+    if (btn && btn.getAttribute("aria-busy") === "true") return;
     const banner = document.getElementById("lab-result-banner");
-    await withButtonBusy(btn, "Generating...", async () => {
+    const tracker = document.getElementById("lab-progress-tracker");
+
+    const ghUser = document.getElementById("input-github-user").value.trim();
+    const wsPath = document.getElementById("input-workspace").value.trim();
+    const queryText = document.getElementById("input-query").value.trim();
+    const hasResume = Array.isArray(state.resumeEvidences) && state.resumeEvidences.length > 0;
+    const ontCount = (state.status && state.status.ontology_subreddit_count) || 292;
+    const aesVal = Number(document.getElementById("slider-aes").value);
+    const cogVal = Number(document.getElementById("slider-cog").value);
+    const domVal = Number(document.getElementById("slider-dom").value);
+
+    const sourceSummary = [];
+    if (ghUser) sourceSummary.push(`GitHub @${ghUser}`);
+    if (wsPath) sourceSummary.push("local workspace");
+    if (hasResume) sourceSummary.push("resume");
+    if (queryText) sourceSummary.push("keywords");
+
+    const step1Label =
+      sourceSummary.length > 0
+        ? `1. Extracting signals from ${sourceSummary.join(" + ")}...`
+        : `1. Loading baseline ${ontCount}-subreddit knowledge graph...`;
+
+    const steps = [
+      { label: step1Label, status: "active" },
+      { label: `2. Scoring ${ontCount} subreddits (BM25F + TF-IDF + PageRank)`, status: "pending" },
+      { label: `3. Balancing ${aesVal} / ${cogVal} / ${domVal} feed by daily post volume`, status: "pending" },
+      { label: "4. Auditing Feed Health & building preview", status: "pending" },
+    ];
+
+    const startedAt = Date.now();
+    if (banner) {
+      banner.className = "result-banner hidden";
+      clearNode(banner);
+    }
+    renderProgressTracker(tracker, "Running offline curation pipeline...", steps);
+    if (tracker && typeof tracker.scrollIntoView === "function") {
+      tracker.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+
+    const scheduleTimer = typeof window.setTimeout === "function" ? window.setTimeout.bind(window) : null;
+    const cancelTimer = typeof window.clearTimeout === "function" ? window.clearTimeout.bind(window) : () => {};
+    const stageTimers = scheduleTimer
+      ? [
+          scheduleTimer(() => {
+            if (steps[0].status === "active") {
+              steps[0].status = "done";
+              steps[1].status = "active";
+              renderProgressTracker(tracker, "Running offline curation pipeline...", steps);
+            }
+          }, ghUser ? 900 : 180),
+          scheduleTimer(() => {
+            if (steps[1].status === "active") {
+              steps[1].status = "done";
+              steps[2].status = "active";
+              renderProgressTracker(tracker, "Running offline curation pipeline...", steps);
+            }
+          }, ghUser ? 1800 : 380),
+        ]
+      : [];
+
+    const busyLabel = ghUser ? `Mining @${ghUser}...` : "Generating...";
+    await withButtonBusy(btn, busyLabel, async () => {
       try {
         const cdpPort = getCdpPort();
         const payload = {
-          workspace_path: document.getElementById("input-workspace").value.trim(),
-          github_username: document.getElementById("input-github-user").value.trim(),
+          workspace_path: wsPath,
+          github_username: ghUser,
           github_token: document.getElementById("input-github-token").value.trim(),
-          query: document.getElementById("input-query").value.trim(),
+          query: queryText,
           resume_evidences: state.resumeEvidences,
           name: document.getElementById("input-manifest-name").value.trim() || "Auto-Generated Curation",
-          target_ratio: [
-            Number(document.getElementById("slider-aes").value),
-            Number(document.getElementById("slider-cog").value),
-            Number(document.getElementById("slider-dom").value),
-          ],
+          target_ratio: [aesVal, cogVal, domVal],
           tier1_count: Number(document.getElementById("slider-tier1").value),
           discover_online: Boolean(document.getElementById("check-discover-online").checked),
           cdp_port: cdpPort,
         };
 
         const res = await apiPost("/api/generate", payload);
+        stageTimers.forEach(cancelTimer);
+
         if (res.manifest) {
+          steps[0].status = "done";
+          steps[1].status = "done";
+          steps[2].status = "done";
+          steps[3].status = "active";
+          renderProgressTracker(tracker, "Finalizing health audit...", steps);
+
           setActiveManifest(res.manifest, true, null, true);
           if (res.manifest.curation_provenance && res.manifest.curation_provenance.diet_health) {
             state.lastAudit = res.manifest.curation_provenance.diet_health;
             renderAnalytics(state.lastAudit);
             renderInspector();
           } else {
-            await auditActiveManifest();
+            await auditActiveManifest(true);
           }
+
+          const elapsedMs = Math.max(1, Math.round(Date.now() - startedAt));
+          steps[3].status = "done";
+          renderProgressTracker(tracker, `Pipeline complete in ${elapsedMs} ms`, steps);
+
           clearNode(banner);
           const warnings = Array.isArray(res.warnings) ? res.warnings : [];
           banner.className = `result-banner${warnings.length > 0 ? " warn" : ""}`;
-          const msgWrap = el("div", {}, [
+
+          const prov = res.manifest.curation_provenance || {};
+          const topTerms = Array.isArray(prov.top_extracted_terms) ? prov.top_extracted_terms.slice(0, 10) : [];
+          const health = prov.diet_health || state.lastAudit || {};
+          const fidelityNum =
+            typeof health.golden_ratio_fidelity_score === "number"
+              ? health.golden_ratio_fidelity_score
+              : typeof health.golden_ratio_fidelity === "number"
+                ? health.golden_ratio_fidelity
+                : null;
+          const fidelity = fidelityNum !== null ? ` · Ratio Accuracy ${fidelityNum.toFixed(1)}%` : "";
+
+          const tier1Entries = [
+            ...(res.manifest.anchor_subreddits || []),
+            ...(res.manifest.domain_priming_subreddits || res.manifest.tier1_systems_subreddits || []),
+          ];
+          const customFeedsCount = Array.isArray(res.manifest.custom_feeds) ? res.manifest.custom_feeds.length : 0;
+
+          const msgWrap = el("div", { class: "lab-result-wrap" }, [
             el("div", {
-              text: `Generated "${res.manifest.name}" using ${res.evidences_count || 0} signals (${(res.sources_used || []).join(", ") || "ontology"}).`,
+              text: `Generated "${res.manifest.name}" using ${res.evidences_count || 0} signals (${(res.sources_used || []).join(", ") || "baseline ontology"})${fidelity}.`,
             }),
             warnings.length > 0
-              ? el("div", { class: "meta-line", text: `Warnings: ${warnings.join(" · ")}` })
+              ? el("div", { class: "summary-warn-box mt-sm", text: `Warnings: ${warnings.join(" · ")}` })
               : null,
           ]);
-          banner.appendChild(msgWrap);
-          const jumpGroup = el("div", { class: "action-row-tight" }, [
+
+          const previewBox = el("div", { class: "lab-inline-preview" });
+          if (topTerms.length > 0) {
+            const termChips = el("div", { class: "chip-row" });
+            for (const t of topTerms) {
+              termChips.appendChild(
+                el("span", {
+                  class: "chip",
+                  text: `${t.term} · w=${Number(t.weight || 0).toFixed(2)}`,
+                })
+              );
+            }
+            previewBox.appendChild(
+              el("div", { class: "lab-preview-section" }, [
+                el("div", { class: "lab-preview-label", text: `Top Extracted Keywords (${topTerms.length})` }),
+                termChips,
+              ])
+            );
+          }
+
+          if (tier1Entries.length > 0) {
+            const subChips = el("div", { class: "chip-row" });
+            for (const entry of tier1Entries.slice(0, 12)) {
+              const name = typeof entry === "string" ? entry : entry.name || "";
+              if (!name) continue;
+              const cat = typeof entry === "object" && entry.category ? entry.category : "";
+              const cls =
+                cat === "aesthetic_leisure"
+                  ? "chip sub-pill-aes"
+                  : cat === "cognitive_curiosity"
+                    ? "chip sub-pill-cog"
+                    : cat === "domain_priming"
+                      ? "chip sub-pill-dom"
+                      : "chip";
+              subChips.appendChild(el("span", { class: cls, text: `r/${name}` }));
+            }
+            if (tier1Entries.length > 12) {
+              subChips.appendChild(el("span", { class: "chip", text: `+${tier1Entries.length - 12} more` }));
+            }
+            previewBox.appendChild(
+              el("div", { class: "lab-preview-section" }, [
+                el("div", {
+                  class: "lab-preview-label",
+                  text: `Selected Subreddits (${tier1Entries.length} Tier-1 Home · ${customFeedsCount} Tier-2 Custom Feeds)`,
+                }),
+                subChips,
+              ])
+            );
+          }
+
+          const jumpGroup = el("div", { class: "action-row-tight lab-result-actions" }, [
             el("button", {
               type: "button",
-              class: "btn btn-secondary btn-sm",
-              text: "Open Inspector",
+              class: "btn btn-primary btn-sm",
+              text: "Open Full Inspector",
               onclick: () => switchTab("inspector"),
             }),
             el("button", {
               type: "button",
-              class: "btn btn-ghost btn-sm",
-              text: "View Health",
+              class: "btn btn-secondary btn-sm",
+              text: "View Health Charts",
               onclick: () => {
                 switchTab("analytics");
-                auditActiveManifest();
+                auditActiveManifest(false);
               },
             }),
+            el("button", {
+              type: "button",
+              class: "btn btn-ghost btn-sm",
+              text: "Preview / Sync",
+              onclick: () => switchTab("console"),
+            }),
           ]);
-          banner.appendChild(jumpGroup);
+          previewBox.appendChild(jumpGroup);
+          msgWrap.appendChild(previewBox);
+          banner.appendChild(msgWrap);
+
           showToast(
-            warnings.length > 0 ? "Generated preset with warnings" : "Generated personalized curation manifest",
+            warnings.length > 0 ? "Generated preset with warnings" : `Generated "${res.manifest.name}" (${elapsedMs} ms)`,
             warnings.length > 0 ? "warn" : "ok"
           );
         }
       } catch (err) {
-        showToast(`Generate failed: ${formatFriendlyError(err.message)}`, "err");
+        stageTimers.forEach(cancelTimer);
+        const activeIdx = steps.findIndex((s) => s.status === "active");
+        const failIdx = activeIdx >= 0 ? activeIdx : 0;
+        const friendly = formatFriendlyError(err);
+        steps[failIdx].status = "error";
+        steps[failIdx].label = `${steps[failIdx].label.replace(/\.\.\.$/, "")} — Failed: ${friendly}`;
+        renderProgressTracker(tracker, "Curation stopped with an error", steps);
+        if (banner) {
+          clearNode(banner);
+          banner.className = "result-banner err";
+          banner.appendChild(
+            el("div", { class: "lab-result-wrap" }, [
+              el("strong", { text: "Could not generate preset" }),
+              el("div", { class: "meta-line mt-sm", text: friendly }),
+            ])
+          );
+        }
+        showToast(`Generate failed: ${friendly}`, "err");
       }
     });
   }
@@ -1021,17 +1573,27 @@
     }
   }
 
+  function setInspectorEditorFeedback(message = "") {
+    const fb = document.getElementById("inspector-editor-feedback");
+    if (!fb) return;
+    fb.textContent = message;
+    fb.classList.toggle("hidden", !message);
+  }
+
   function addSubredditToManifest(rawSub, pillar, targetTier) {
     const m = state.activeManifest;
     if (!m) {
       showToast("Load or generate a manifest first.", "err");
-      return;
+      return false;
     }
     const subName = normalizeSubredditInput(rawSub);
     if (!isValidSubredditName(subName)) {
-      showToast("Enter a valid subreddit name (2-21 letters, numbers, or underscores).", "err");
-      return;
+      const msg = "Enter a valid subreddit name (2-21 letters, numbers, or underscores).";
+      setInspectorEditorFeedback(msg);
+      showToast(msg, "err");
+      return false;
     }
+    setInspectorEditorFeedback("");
     ensureManifestArrays(m);
     const key = subName.toLowerCase();
     state.excludedSubs.delete(key);
@@ -1063,6 +1625,7 @@
       }
     }
     applyManifestMutation(`Added r/${subName}`);
+    return true;
   }
 
   function moveSubredditTier(item) {
@@ -1106,25 +1669,31 @@
     const m = state.activeManifest;
     if (!m) {
       showToast("Load or generate a manifest first.", "err");
-      return;
+      return false;
     }
     const displayName = String(rawFeedName || "").trim();
     if (!displayName) {
-      showToast("Enter a Custom Feed name.", "err");
-      return;
+      const msg = "Enter a Custom Feed name (e.g. systems_deep).";
+      setInspectorEditorFeedback(msg);
+      showToast(msg, "err");
+      return false;
     }
     ensureManifestArrays(m);
     const feedSlug = slugifyName(displayName, "focus_domain").replace(/-/g, "_").slice(0, 48);
     if (m.custom_feeds.some((f) => String(f.feed_name).toLowerCase() === feedSlug)) {
-      showToast(`Custom Feed "${feedSlug}" already exists.`, "err");
-      return;
+      const msg = `Custom Feed "${feedSlug}" already exists.`;
+      setInspectorEditorFeedback(msg);
+      showToast(msg, "err");
+      return false;
     }
+    setInspectorEditorFeedback("");
     m.custom_feeds.push({
       feed_name: feedSlug,
       display_name: displayName,
       subreddits: [],
     });
     applyManifestMutation(`Created Custom Feed "${displayName}"`);
+    return true;
   }
 
   function removeCustomFeedFromManifest(feedName) {
@@ -1317,10 +1886,36 @@
     if (!m) {
       algoBadge.textContent = "No manifest loaded";
       container.appendChild(
-        el("div", {
-          class: "meta-line",
-          text: "Generate a preset in Auto-Curate Lab or load one from the 17-Preset Gallery.",
-        })
+        buildEmptyState(
+          "No active manifest loaded",
+          "Generate a personalized preset from your signals, pick one of the 17 curated presets, or open a custom JSON file to inspect its knowledge graph.",
+          [
+            el("button", {
+              type: "button",
+              class: "btn btn-primary btn-sm",
+              text: "Auto-Curate Lab",
+              onclick: () => switchTab("lab"),
+            }),
+            el("button", {
+              type: "button",
+              class: "btn btn-secondary btn-sm",
+              text: "Browse 17 Presets",
+              onclick: () => switchTab("gallery"),
+            }),
+            el("button", {
+              type: "button",
+              class: "btn btn-ghost btn-sm",
+              text: "Open Custom JSON",
+              onclick: () => {
+                const inp = document.getElementById("import-manifest-input");
+                if (inp) {
+                  inp.value = "";
+                  inp.click();
+                }
+              },
+            }),
+          ]
+        )
       );
       return;
     }
@@ -1361,7 +1956,28 @@
     });
 
     if (filtered.length === 0) {
-      container.appendChild(el("div", { class: "meta-line", text: "No matching subreddits." }));
+      container.appendChild(
+        buildEmptyState(
+          "No matching subreddits",
+          "No communities match your current search or pillar/tier filters.",
+          [
+            el("button", {
+              type: "button",
+              class: "btn btn-secondary btn-sm",
+              text: "Clear Search & Filters",
+              onclick: () => {
+                const sEl = document.getElementById("inspector-search");
+                const pEl = document.getElementById("inspector-pillar");
+                const tEl = document.getElementById("inspector-tier");
+                if (sEl) sEl.value = "";
+                if (pEl) pEl.value = "all";
+                if (tEl) tEl.value = "all";
+                renderInspector();
+              },
+            }),
+          ]
+        )
+      );
       return;
     }
 
@@ -1498,15 +2114,15 @@
     if (status && status.authenticated && status.username) {
       badge.textContent = `Connected as u/${status.username}`;
       badge.className = "status-pill status-ok";
-      msg.textContent = "Your Reddit account is connected and ready to update.";
+      msg.textContent = status.status_hint || "Your Reddit account is connected and ready to update.";
     } else if (status && status.cdp_connected) {
       badge.textContent = "Browser open (sign in needed)";
       badge.className = "status-pill status-info";
-      msg.textContent = "Browser is open. Sign in to Reddit in that window, then click Check Connection.";
+      msg.textContent = status.status_hint || "Browser is open. Sign in to Reddit in that window, then click Check Connection.";
     } else {
       badge.textContent = "Not connected";
       badge.className = "status-pill status-off";
-      msg.textContent = "Launch the browser window, log in to your Reddit account once, then click Check Connection.";
+      msg.textContent = status.status_hint || "Launch the browser window, log in to your Reddit account once, then click Check Connection.";
     }
     renderConnectionChecklist(status);
   }
@@ -1591,15 +2207,52 @@
     if (!grid) return;
     clearNode(grid);
     const searchEl = document.getElementById("easy-preset-search");
+    if (!state.presetsLoaded && !state.presetsError) {
+      grid.appendChild(buildEmptyState("Loading curated topic packs...", "Reading local preset library."));
+      return;
+    }
+    if (state.presetsError) {
+      grid.appendChild(
+        buildEmptyState("Could not load topic packs", state.presetsError, [
+          el("button", {
+            type: "button",
+            class: "btn btn-secondary btn-sm",
+            text: "Retry",
+            onclick: () => loadPresets(),
+          }),
+        ])
+      );
+      return;
+    }
     const list = filterAndSortPresets(searchEl && searchEl.value, state.easyCategory);
 
     if (list.length === 0) {
-      grid.appendChild(el("div", { class: "meta-line", text: "No topic packs match this filter." }));
+      grid.appendChild(
+        buildEmptyState(
+          "No topic packs match this filter",
+          state.easyCategory === "pinned"
+            ? "You haven't pinned any topic packs yet. Click the star icon on any pack to pin it."
+            : "Try clearing your search or switching back to All packs.",
+          [
+            el("button", {
+              type: "button",
+              class: "btn btn-secondary btn-sm",
+              text: "Reset Filters",
+              onclick: () => {
+                if (searchEl) searchEl.value = "";
+                state.easyCategory = "all";
+                renderEasyPresets();
+              },
+            }),
+          ]
+        )
+      );
       return;
     }
 
     for (const p of list) {
       const isSelected = state.activePresetId === p.id;
+      const isLoading = state.loadingPresetId === p.id;
       const isPinned = state.pinnedPresets.has(p.id);
       const count = (p.anchor_count || 0) + (p.domain_priming_count || 0);
       const pinBtn = el("button", {
@@ -1616,8 +2269,9 @@
       const card = el("div", {
         role: "button",
         tabindex: "0",
-        class: `easy-preset-card${isSelected ? " selected" : ""}`,
+        class: `easy-preset-card${isSelected ? " selected" : ""}${isLoading ? " is-loading" : ""}`,
         "aria-pressed": isSelected ? "true" : "false",
+        "aria-busy": isLoading ? "true" : null,
         onclick: () => loadSinglePreset(p.id),
         onkeydown: (ev) => {
           if (ev.key === "Enter" || ev.key === " ") {
@@ -1627,7 +2281,7 @@
         },
       }, [
         el("div", { class: "preset-card-head" }, [
-          el("div", { class: "preset-title", text: p.name }),
+          el("div", { class: "preset-title", text: isLoading ? `${p.name} (Loading...)` : p.name }),
           pinBtn,
         ]),
         el("div", { class: "preset-desc", text: p.description || "" }),
@@ -1644,10 +2298,10 @@
       try {
         const port = getCdpPort();
         await apiPost("/api/launch-browser", { port, browser: null });
-        showToast("Reddit browser opened");
+        showToast("Reddit browser opened — sign in on reddit.com, then click Check Connection.");
         await refreshStatus(true);
       } catch (err) {
-        showToast(`Could not open browser: ${formatFriendlyError(err.message)}`, "err");
+        showToast(`Could not open browser: ${formatFriendlyError(err)}`, "err");
       }
     });
   }
@@ -1715,11 +2369,17 @@
 
   async function handleEasyPreview() {
     const m = getEffectiveManifest();
+    const banner = document.getElementById("easy-apply-result");
     if (!m) {
-      showToast("Pick a preset or open a custom JSON file first.", "err");
+      const msg = "Pick a preset or open a custom JSON file in Step 1 first.";
+      if (banner) {
+        clearNode(banner);
+        banner.className = "easy-banner warn";
+        banner.appendChild(el("div", { text: msg }));
+      }
+      showToast(msg, "warn");
       return;
     }
-    const banner = document.getElementById("easy-apply-result");
     banner.className = "easy-banner hidden";
     clearNode(banner);
     await withButtonBusy("easy-btn-preview", "Previewing...", async () => {
@@ -1755,20 +2415,83 @@
         }
         showToast("Preview ready (no changes made to Reddit)");
       } catch (err) {
+        const friendly = formatFriendlyError(err);
         banner.className = "easy-banner err";
-        banner.textContent = `Preview failed: ${formatFriendlyError(err.message)}`;
-        showToast(`Preview failed: ${err.message}`, "err");
+        banner.appendChild(el("div", { text: `Preview failed: ${friendly}` }));
+        showToast(`Preview failed: ${friendly}`, "err");
       }
     });
   }
 
-  async function handleEasyApply() {
+  function renderEasyApplyOfflineGuidance(banner, status) {
+    clearNode(banner);
+    const cdpOpen = Boolean(status && (status.mode === "cdp_unauthenticated" || status.cdp_connected));
+    const port = (status && status.cdp_port) || 9222;
+    banner.className = "easy-banner warn";
+    banner.appendChild(
+      el("div", {
+        text: cdpOpen
+          ? `Browser is open on port ${port}, but you are not signed in to Reddit yet. Sign in on reddit.com in that browser window, then click Check Connection.`
+          : `Reddit browser is not connected yet (CDP port ${port} is offline). Open Reddit Browser in Step 2 and sign in first, or run an Offline Preview right now.`,
+      })
+    );
+    banner.appendChild(
+      el("div", { class: "summary-card-actions" }, [
+        !cdpOpen
+          ? el("button", {
+              type: "button",
+              class: "btn btn-primary btn-sm",
+              text: "Open Reddit Browser",
+              onclick: () => handleEasyLaunch(),
+            })
+          : null,
+        el("button", {
+          type: "button",
+          class: "btn btn-secondary btn-sm",
+          text: "Check Connection",
+          onclick: () => refreshStatusWithToast("easy-btn-check", "Checking..."),
+        }),
+        el("button", {
+          type: "button",
+          class: "btn btn-secondary btn-sm",
+          text: "Preview Offline (No Login)",
+          onclick: () => handleEasyPreview(),
+        }),
+        el("button", {
+          type: "button",
+          class: "btn btn-ghost btn-sm",
+          text: "Try Applying Anyway",
+          onclick: () => handleEasyApply(true),
+        }),
+      ])
+    );
+  }
+
+  async function handleEasyApply(forceLive = false) {
     const m = getEffectiveManifest();
+    const banner = document.getElementById("easy-apply-result");
     if (!m) {
-      showToast("Pick a preset or open a custom JSON file first.", "err");
+      const msg = "Pick a preset or open a custom JSON file in Step 1 first.";
+      if (banner) {
+        clearNode(banner);
+        banner.className = "easy-banner warn";
+        banner.appendChild(el("div", { text: msg }));
+      }
+      showToast(msg, "warn");
       return;
     }
-    const banner = document.getElementById("easy-apply-result");
+
+    if (!forceLive && state.status && !state.status.authenticated) {
+      renderEasyApplyOfflineGuidance(banner, state.status);
+      showToast(
+        state.status.cdp_connected
+          ? "Sign in to Reddit in the debug browser window first, or use Offline Preview."
+          : "Open Reddit Browser in Step 2 first, or use Offline Preview.",
+        "warn"
+      );
+      return;
+    }
+
     banner.className = "easy-banner hidden";
     clearNode(banner);
     await withButtonBusy("easy-btn-apply", "Applying...", async () => {
@@ -1835,23 +2558,55 @@
         await refreshStatus(true);
         await loadSnapshots();
       } catch (err) {
+        const friendly = formatFriendlyError(err);
+        clearNode(banner);
         banner.className = "easy-banner err";
-        banner.textContent = `Could not apply yet: ${formatFriendlyError(err.message)}`;
-        showToast(`Apply failed: ${err.message}`, "err");
+        banner.appendChild(el("div", { text: `Could not apply yet: ${friendly}` }));
+        if (isCdpOrAuthError(err)) {
+          banner.appendChild(
+            el("div", { class: "summary-card-actions" }, [
+              el("button", {
+                type: "button",
+                class: "btn btn-primary btn-sm",
+                text: "Open Reddit Browser",
+                onclick: () => handleEasyLaunch(),
+              }),
+              el("button", {
+                type: "button",
+                class: "btn btn-secondary btn-sm",
+                text: "Preview Offline (No Login)",
+                onclick: () => handleEasyPreview(),
+              }),
+            ])
+          );
+        }
+        showToast(`Apply failed: ${friendly}`, "err");
       }
     });
   }
 
   // --- Preset Gallery & Mixer ---
   async function loadPresets() {
+    state.presetsError = null;
+    if (!state.presetsLoaded) {
+      renderEasyPresets();
+      renderPresetGallery();
+    }
     try {
       const res = await apiGet("/api/presets");
       state.presets = res.presets || [];
+      state.presetsLoaded = true;
+      state.presetsError = null;
       renderEasyPresets();
       renderPresetGallery();
       populateMixerSelect();
     } catch (err) {
-      showToast(`Failed to load presets: ${err.message}`, "err");
+      const friendly = formatFriendlyError(err);
+      state.presetsLoaded = true;
+      state.presetsError = friendly;
+      renderEasyPresets();
+      renderPresetGallery();
+      showToast(`Failed to load presets: ${friendly}`, "err");
     }
   }
 
@@ -1859,6 +2614,10 @@
     const select = document.getElementById("mixer-preset-select");
     if (!select) return;
     clearNode(select);
+    if (state.presets.length === 0) {
+      select.appendChild(el("option", { value: "", text: "No presets available" }));
+      return;
+    }
     for (const p of state.presets) {
       select.appendChild(el("option", { value: p.id, text: `${p.name} (${p.id})` }));
     }
@@ -1873,17 +2632,54 @@
     if (!grid) return;
     clearNode(grid);
     const searchEl = document.getElementById("gallery-search");
+    if (!state.presetsLoaded && !state.presetsError) {
+      grid.appendChild(buildEmptyState("Loading presets...", "Reading local preset catalog."));
+      return;
+    }
+    if (state.presetsError) {
+      grid.appendChild(
+        buildEmptyState("Could not load presets", state.presetsError, [
+          el("button", {
+            type: "button",
+            class: "btn btn-secondary btn-sm",
+            text: "Retry",
+            onclick: () => loadPresets(),
+          }),
+        ])
+      );
+      return;
+    }
     const list = filterAndSortPresets(searchEl && searchEl.value, state.galleryCategory);
 
     if (list.length === 0) {
-      grid.appendChild(el("div", { class: "meta-line", text: "No presets match this filter." }));
+      grid.appendChild(
+        buildEmptyState(
+          "No presets match this filter",
+          state.galleryCategory === "pinned"
+            ? "Pin favorite presets using the star button to find them quickly here."
+            : "Try clearing your search or switching back to All presets.",
+          [
+            el("button", {
+              type: "button",
+              class: "btn btn-secondary btn-sm",
+              text: "Reset Filters",
+              onclick: () => {
+                if (searchEl) searchEl.value = "";
+                state.galleryCategory = "all";
+                renderPresetGallery();
+              },
+            }),
+          ]
+        )
+      );
       return;
     }
 
     for (const p of list) {
       const isSelected = state.activePresetId === p.id;
+      const isLoading = state.loadingPresetId === p.id;
       const isPinned = state.pinnedPresets.has(p.id);
-      const card = el("article", { class: `preset-card${isSelected ? " selected" : ""}` }, [
+      const card = el("article", { class: `preset-card${isSelected ? " selected" : ""}${isLoading ? " is-loading" : ""}` }, [
         el("div", {}, [
           el("div", { class: "preset-card-head" }, [
             el("div", { class: "preset-title", text: p.name }),
@@ -1905,13 +2701,14 @@
           el("button", {
             type: "button",
             class: "btn btn-secondary btn-sm",
-            text: isSelected ? "Active" : "Load Preset",
+            disabled: isLoading,
+            text: isLoading ? "Loading..." : isSelected ? "Active" : "Load Preset",
             onclick: () => loadSinglePreset(p.id),
           }),
           el("button", {
             type: "button",
             class: "btn btn-ghost btn-sm",
-            text: "+ Mix",
+            text: p.id in state.mixerWeights ? "In Mix ✓" : "+ Mix",
             onclick: () => addPresetToMixer(p.id),
           }),
         ]),
@@ -1921,22 +2718,41 @@
   }
 
   async function loadSinglePreset(presetId) {
+    const seq = ++state.presetLoadSeq;
+    state.loadingPresetId = presetId;
+    renderEasyPresets();
+    renderPresetGallery();
     try {
       const manifest = await apiGet(`/api/presets/${encodeURIComponent(presetId)}`);
+      if (seq !== state.presetLoadSeq) return;
+      state.loadingPresetId = null;
       setActiveManifest(manifest, true, presetId, true);
       showToast(`Loaded preset: ${manifest.name || presetId}`);
       await auditActiveManifest(true);
     } catch (err) {
-      showToast(`Load failed: ${err.message}`, "err");
+      if (seq !== state.presetLoadSeq) return;
+      state.loadingPresetId = null;
+      renderEasyPresets();
+      renderPresetGallery();
+      showToast(`Load failed: ${formatFriendlyError(err)}`, "err");
     }
   }
 
   function addPresetToMixer(presetId) {
-    if (!presetId) return;
-    if (!(presetId in state.mixerWeights)) {
-      state.mixerWeights[presetId] = 1.0;
+    if (!presetId) {
+      showToast("Select a preset to add to the mixer.", "warn");
+      return;
     }
+    const found = state.presets.find((p) => p.id === presetId);
+    const label = (found && found.name) || presetId;
+    if (presetId in state.mixerWeights) {
+      showToast(`"${label}" is already in the mixer.`, "info");
+      return;
+    }
+    state.mixerWeights[presetId] = 1.0;
     renderMixerList();
+    renderPresetGallery();
+    showToast(`Added "${label}" to mixer`, "info");
   }
 
   function updateMixerPercentages() {
@@ -1992,6 +2808,7 @@
             onclick: () => {
               delete state.mixerWeights[id];
               renderMixerList();
+              renderPresetGallery();
             },
           }),
         ]),
@@ -2003,8 +2820,9 @@
 
   async function handleMixBlend() {
     const entries = Object.entries(state.mixerWeights);
+    const banner = document.getElementById("mixer-result-banner");
     if (entries.length === 0) {
-      showToast("Add presets to the mixer first.", "err");
+      showToast("Add one or more presets to the mixer first.", "warn");
       return;
     }
     const total = entries.reduce((acc, [, w]) => acc + Number(w), 0) || 1;
@@ -2013,6 +2831,10 @@
       normalized[k] = Number(w) / total;
     }
     const sTier1 = document.getElementById("slider-tier1");
+    if (banner) {
+      banner.className = "result-banner hidden";
+      clearNode(banner);
+    }
     await withButtonBusy("btn-mix-blend", "Blending...", async () => {
       try {
         const res = await apiPost("/api/mix", {
@@ -2026,20 +2848,142 @@
         });
         if (res.manifest) {
           setActiveManifest(res.manifest, true, null, true);
-          showToast(`Blended ${entries.length} presets`);
           await auditActiveManifest(true);
+          if (banner) {
+            clearNode(banner);
+            banner.className = "result-banner";
+            const t1Count =
+              (res.manifest.anchor_subreddits || []).length +
+              (res.manifest.domain_priming_subreddits || res.manifest.tier1_systems_subreddits || []).length;
+            const feedsCount = (res.manifest.custom_feeds || []).length;
+            banner.appendChild(
+              el("div", { class: "lab-result-wrap" }, [
+                el("strong", { text: `Blended "${res.manifest.name || "Mixed Preset"}"` }),
+                el("div", {
+                  class: "meta-line",
+                  text: `${entries.length} preset(s) blended · ${t1Count} Tier-1 communities · ${feedsCount} custom feed(s)`,
+                }),
+                el("div", { class: "action-row-tight lab-result-actions" }, [
+                  el("button", {
+                    type: "button",
+                    class: "btn btn-primary btn-sm",
+                    text: "Inspect Graph",
+                    onclick: () => switchTab("inspector"),
+                  }),
+                  el("button", {
+                    type: "button",
+                    class: "btn btn-secondary btn-sm",
+                    text: "View Health Charts",
+                    onclick: () => switchTab("analytics"),
+                  }),
+                  el("button", {
+                    type: "button",
+                    class: "btn btn-ghost btn-sm",
+                    text: "Preview / Sync",
+                    onclick: () => switchTab("console"),
+                  }),
+                ]),
+              ])
+            );
+          }
+          showToast(`Blended ${entries.length} preset(s)`);
         }
       } catch (err) {
-        showToast(`Mix failed: ${err.message}`, "err");
+        const friendly = formatFriendlyError(err);
+        if (banner) {
+          clearNode(banner);
+          banner.className = "result-banner err";
+          banner.appendChild(el("div", { text: `Mix failed: ${friendly}` }));
+        }
+        showToast(`Mix failed: ${friendly}`, "err");
       }
     });
   }
 
   // --- Diet Health & SVG Charts ---
+  function setAnalyticsBanner(kind, message, actions = []) {
+    const banner = document.getElementById("analytics-status-banner");
+    if (!banner) return;
+    clearNode(banner);
+    if (!message) {
+      banner.className = "easy-banner hidden";
+      return;
+    }
+    banner.className = `easy-banner ${kind}`;
+    banner.appendChild(el("div", { text: message }));
+    const validActions = (actions || []).filter(Boolean);
+    if (validActions.length > 0) {
+      banner.appendChild(el("div", { class: "summary-card-actions" }, validActions));
+    }
+  }
+
+  function renderAnalyticsEmptyState() {
+    const donutStage = document.getElementById("svg-donut-container");
+    const legendEl = document.getElementById("svg-donut-legend");
+    const kpiGrid = document.getElementById("health-kpi-grid");
+    const recList = document.getElementById("audit-recommendations");
+    const tableWrap = document.getElementById("audit-shares-table");
+    if (!donutStage || !legendEl || !kpiGrid || !recList || !tableWrap) return;
+
+    clearNode(donutStage);
+    clearNode(legendEl);
+    clearNode(kpiGrid);
+    clearNode(recList);
+    clearNode(tableWrap);
+
+    donutStage.appendChild(
+      buildEmptyState(
+        "No diet audit loaded yet",
+        "Load a preset, generate a custom curation, or audit your live Reddit account to see velocity-weighted Golden Ratio fidelity.",
+        [
+          el("button", {
+            type: "button",
+            class: "btn btn-primary btn-sm",
+            text: "Browse 17 Presets",
+            onclick: () => switchTab("gallery"),
+          }),
+          el("button", {
+            type: "button",
+            class: "btn btn-secondary btn-sm",
+            text: "Auto-Curate Lab",
+            onclick: () => switchTab("lab"),
+          }),
+        ]
+      )
+    );
+    kpiGrid.appendChild(
+      buildEmptyState("Metrics awaiting audit", "Composite health, TVD drift, Shannon entropy, Gini concentration, and dominance caps appear here.")
+    );
+    recList.appendChild(el("li", { text: "Load or generate a manifest to compute rebalancing prescriptions." }));
+    tableWrap.appendChild(
+      buildEmptyState("No per-subreddit velocity shares yet", "Once audited, every Tier-1 subreddit's daily velocity and impression share will appear here.")
+    );
+  }
+
   async function auditActiveManifest(silent = false) {
     const m = getEffectiveManifest();
     if (!m) {
-      if (!silent) showToast("No active manifest to audit.", "err");
+      if (!silent) {
+        setAnalyticsBanner(
+          "warn",
+          "No active manifest loaded to audit. Load a preset from the Gallery, generate one in Auto-Curate Lab, or open a custom JSON file.",
+          [
+            el("button", {
+              type: "button",
+              class: "btn btn-primary btn-sm",
+              text: "Browse 17 Presets",
+              onclick: () => switchTab("gallery"),
+            }),
+            el("button", {
+              type: "button",
+              class: "btn btn-secondary btn-sm",
+              text: "Auto-Curate Lab",
+              onclick: () => switchTab("lab"),
+            }),
+          ]
+        );
+        showToast("No active manifest to audit.", "warn");
+      }
       return;
     }
     const runAudit = async () => {
@@ -2047,11 +2991,19 @@
         const res = await apiPost("/api/audit", { manifest: m });
         if (res.audit) {
           state.lastAudit = res.audit;
+          setAnalyticsBanner("", "");
           renderAnalytics(res.audit);
           renderInspector();
+          if (!silent) {
+            showToast(`Audit complete: ${Number(res.audit.composite_health_score ?? 0).toFixed(1)}/100`);
+          }
         }
       } catch (err) {
-        showToast(`Audit failed: ${err.message}`, "err");
+        const friendly = formatFriendlyError(err);
+        if (!silent) {
+          setAnalyticsBanner("err", `Audit failed: ${friendly}`);
+        }
+        showToast(`Audit failed: ${friendly}`, "err");
       }
     };
     if (silent) {
@@ -2076,11 +3028,35 @@
         });
         if (res.audit) {
           state.lastAudit = res.audit;
+          setAnalyticsBanner("info", "Showing live Reddit subscription diet health audit.");
           renderAnalytics(res.audit);
           showToast("Audited live Reddit subscriptions");
         }
       } catch (err) {
-        showToast(`Live audit error: ${formatFriendlyError(err.message)}`, "err");
+        const friendly = formatFriendlyError(err);
+        const actions = [];
+        if (isCdpOrAuthError(err)) {
+          actions.push(
+            el("button", {
+              type: "button",
+              class: "btn btn-primary btn-sm",
+              text: "Open Browser Console",
+              onclick: () => switchTab("console"),
+            })
+          );
+        }
+        if (getEffectiveManifest()) {
+          actions.push(
+            el("button", {
+              type: "button",
+              class: "btn btn-secondary btn-sm",
+              text: "Audit Active Manifest Offline",
+              onclick: () => auditActiveManifest(false),
+            })
+          );
+        }
+        setAnalyticsBanner("err", `Live audit unavailable: ${friendly}`, actions);
+        showToast(`Live audit error: ${friendly}`, "err");
       }
     });
   }
@@ -2122,7 +3098,10 @@
     clearNode(recList);
     clearNode(tableWrap);
 
-    if (!audit) return;
+    if (!audit) {
+      renderAnalyticsEmptyState();
+      return;
+    }
 
     const actual = audit.actual_velocity_distribution_pct || {};
     const target = audit.target_distribution_pct || {};
@@ -2135,33 +3114,36 @@
     const aCog = Number(actual.cognitive_curiosity ?? 0);
     const aDom = Number(actual.domain_priming ?? 0);
 
-    const svg = svgEl("svg", { viewBox: "0 0 220 220", width: "220", height: "220" });
+    const svg = svgEl("svg", {
+      viewBox: "0 0 220 220",
+      width: "220",
+      height: "220",
+      role: "img",
+      "aria-label": `Composite diet health score ${Math.round(Number(audit.composite_health_score ?? 0))} out of 100`,
+    });
     svg.appendChild(
-      svgEl("circle", { cx: 110, cy: 110, r: 82, fill: "none", stroke: "#1f2937", "stroke-width": 18 })
+      svgEl("circle", { cx: 110, cy: 110, r: 82, fill: "none", class: "donut-track", "stroke-width": 18 })
     );
     svg.appendChild(
-      svgEl("circle", { cx: 110, cy: 110, r: 58, fill: "none", stroke: "#1f2937", "stroke-width": 12 })
+      svgEl("circle", { cx: 110, cy: 110, r: 58, fill: "none", class: "donut-track", "stroke-width": 12 })
     );
 
     appendDonutRing(svg, 110, 110, 82, 18, [
-      { pct: aAes, color: "#38bdf8" },
-      { pct: aCog, color: "#a78bfa" },
-      { pct: aDom, color: "#f59e0b" },
+      { pct: aAes, color: "#0284c7" },
+      { pct: aCog, color: "#7c3aed" },
+      { pct: aDom, color: "#d97706" },
     ]);
     appendDonutRing(svg, 110, 110, 58, 12, [
-      { pct: tAes, color: "rgba(56,189,248,0.45)" },
-      { pct: tCog, color: "rgba(167,139,250,0.45)" },
-      { pct: tDom, color: "rgba(245,158,11,0.45)" },
+      { pct: tAes, color: "rgba(2,132,199,0.38)" },
+      { pct: tCog, color: "rgba(124,58,237,0.38)" },
+      { pct: tDom, color: "rgba(217,119,6,0.38)" },
     ]);
 
     const scoreTxt = svgEl("text", {
       x: 110,
       y: 108,
       "text-anchor": "middle",
-      fill: "#e6edf7",
-      "font-size": "24",
-      "font-weight": "700",
-      "font-family": "monospace",
+      class: "donut-score-text",
     });
     scoreTxt.textContent = `${Math.round(Number(audit.composite_health_score ?? 0))}`;
     svg.appendChild(scoreTxt);
@@ -2170,9 +3152,7 @@
       x: 110,
       y: 126,
       "text-anchor": "middle",
-      fill: "#93a1bc",
-      "font-size": "10",
-      "font-family": "sans-serif",
+      class: "donut-sub-text",
     });
     subTxt.textContent = "HEALTH / 100";
     svg.appendChild(subTxt);
@@ -2245,6 +3225,10 @@
         ),
       ]);
       tableWrap.appendChild(table);
+    } else {
+      tableWrap.appendChild(
+        buildEmptyState("No per-subreddit velocity rows", "Add Tier-1 subreddits to see individual velocity shares.")
+      );
     }
   }
 
@@ -2295,17 +3279,50 @@
     ]);
   }
 
+  function renderConsoleDiffEmptyState(box) {
+    if (!box) return;
+    clearNode(box);
+    box.appendChild(
+      buildEmptyState(
+        "No diff or sync output yet",
+        "Run Dry-Run Sync (works 100% offline) or Preview Diff to inspect upcoming subscription and custom feed changes before touching Reddit."
+      )
+    );
+  }
+
+  function renderConsoleErrorCard(box, title, err, actions = []) {
+    if (!box) return;
+    clearNode(box);
+    const friendly = formatFriendlyError(err);
+    const validActions = (actions || []).filter(Boolean);
+    box.appendChild(
+      el("div", { class: "summary-card err" }, [
+        el("div", { class: "summary-badges" }, [
+          el("span", { class: "badge badge-dom", text: title }),
+          err && err.code ? el("span", { class: "badge", text: err.code }) : null,
+        ]),
+        el("div", { class: "summary-warn-box", text: friendly }),
+        validActions.length > 0 ? el("div", { class: "summary-card-actions" }, validActions) : null,
+      ])
+    );
+  }
+
   function renderDiffCard(box, diff) {
     clearNode(box);
-    const toSub = diff.to_subscribe || [];
-    const already = diff.already_subscribed || [];
-    const toUnsub = diff.to_unsubscribe || [];
-    const kept = diff.unmanaged_kept || [];
-    const feeds = diff.custom_feeds || {};
-    const unmanagedFeeds = diff.unmanaged_custom_feeds || [];
+    const toSub = Array.isArray(diff.to_subscribe) ? diff.to_subscribe : [];
+    const already = Array.isArray(diff.already_subscribed) ? diff.already_subscribed : [];
+    const toUnsub = Array.isArray(diff.to_unsubscribe) ? diff.to_unsubscribe : [];
+    const kept = Array.isArray(diff.unmanaged_kept) ? diff.unmanaged_kept : [];
+    const feeds = diff.custom_feeds && typeof diff.custom_feeds === "object" ? diff.custom_feeds : {};
+    const unmanagedFeeds = Array.isArray(diff.unmanaged_custom_feeds) ? diff.unmanaged_custom_feeds : [];
+    const isOffline = diff.mode === "offline_preview" || diff.cdp_reachable === false;
+    const warnings = Array.isArray(diff.warnings) ? diff.warnings.map((w) => normalizeFailureError(w, "")).filter(Boolean) : [];
 
-    const card = el("div", { class: "summary-card" }, [
+    const card = el("div", { class: `summary-card${isOffline ? " warn" : ""}` }, [
       el("div", { class: "summary-badges" }, [
+        isOffline
+          ? el("span", { class: "badge badge-dom", text: "Offline Preview (CDP offline)" })
+          : el("span", { class: "badge badge-accent", text: "Live Account Diff" }),
         el("span", { class: "badge badge-aes", text: `+ Subscribe (${toSub.length})` }),
         el("span", { class: "badge badge-accent", text: `✓ Already Followed (${already.length})` }),
         el("span", { class: `badge${toUnsub.length > 0 ? " badge-dom" : ""}`, text: `- Prune (${toUnsub.length})` }),
@@ -2315,11 +3332,30 @@
           ? el("span", { class: "badge", text: `Unmanaged Feeds (${unmanagedFeeds.length})` })
           : null,
       ]),
+      isOffline
+        ? el("div", {
+            class: "summary-warn-box",
+            text:
+              warnings.join(" · ") ||
+              diff.reason ||
+              "Reddit browser is offline — showing manifest communities as an offline preview. Launch Browser & sign in for an exact live diff.",
+          })
+        : null,
       toSub.length > 0
         ? el("div", { class: "meta-line", text: `Subscribe: ${toSub.map((s) => `r/${s}`).join(", ")}` })
         : el("div", { class: "meta-line", text: "All Tier-1 subreddits already subscribed." }),
       toUnsub.length > 0
         ? el("div", { class: "summary-warn-box", text: `Will prune: ${toUnsub.map((s) => `r/${s}`).join(", ")}` })
+        : null,
+      isOffline
+        ? el("div", { class: "summary-card-actions" }, [
+            el("button", {
+              type: "button",
+              class: "btn btn-primary btn-sm",
+              text: "Launch Browser for Live Diff",
+              onclick: () => handleLaunchBrowser(),
+            }),
+          ])
         : null,
       buildRawJsonDetails(diff),
     ]);
@@ -2329,10 +3365,10 @@
   function renderSyncCard(box, sync) {
     clearNode(box);
     const subInfo = sync.subscriptions || {};
-    const subscribed = subInfo.subscribed || [];
-    const already = subInfo.already_subscribed || [];
-    const unsubscribed = subInfo.unsubscribed || [];
-    const feeds = sync.custom_feeds || {};
+    const subscribed = Array.isArray(subInfo.subscribed) ? subInfo.subscribed : [];
+    const already = Array.isArray(subInfo.already_subscribed) ? subInfo.already_subscribed : [];
+    const unsubscribed = Array.isArray(subInfo.unsubscribed) ? subInfo.unsubscribed : [];
+    const feeds = sync.custom_feeds && typeof sync.custom_feeds === "object" ? sync.custom_feeds : {};
     const failures = extractSyncFailures(sync);
 
     const cardCls = failures.hasFailures ? (subscribed.length === 0 && already.length === 0 ? " err" : " warn") : "";
@@ -2357,6 +3393,9 @@
           ? el("span", { class: "badge badge-dom", text: `⚠ Failures (${failures.totalIssues})` })
           : null,
       ]),
+      sync.mode === "offline_dry_run" && sync.reason
+        ? el("div", { class: "meta-line", text: `Offline note: ${sync.reason}` })
+        : null,
       failures.hasFailures
         ? el("div", {
             class: "summary-warn-box",
@@ -2369,7 +3408,9 @@
               .filter(Boolean)
               .join(" · "),
           })
-        : null,
+        : failures.warnings.length > 0
+          ? el("div", { class: "meta-line", text: failures.warnings.join(" · ") })
+          : null,
       buildRawJsonDetails(sync),
     ]);
     box.appendChild(card);
@@ -2377,21 +3418,57 @@
 
   function renderRollbackCard(box, rb) {
     clearNode(box);
-    const restored = rb.restored_subscriptions || [];
-    const removed = rb.removed_subscriptions || [];
-    const restoredFeeds = Object.keys(rb.restored_custom_feeds || {});
-    const deletedFeeds = rb.deleted_custom_feeds || [];
+    const restored = Array.isArray(rb.restored_subscriptions) ? rb.restored_subscriptions : [];
+    const removed = Array.isArray(rb.removed_subscriptions) ? rb.removed_subscriptions : [];
+    const restoredFeeds = rb.restored_custom_feeds && typeof rb.restored_custom_feeds === "object"
+      ? Object.keys(rb.restored_custom_feeds)
+      : [];
+    const deletedFeeds = Array.isArray(rb.deleted_custom_feeds) ? rb.deleted_custom_feeds : [];
+    const failedSubs = (Array.isArray(rb.failed_subscriptions) ? rb.failed_subscriptions : [])
+      .map((x) => normalizeFailureName(x))
+      .filter(Boolean);
+    const failedFeedsRaw = Array.isArray(rb.failed_custom_feeds) ? rb.failed_custom_feeds : [];
+    const failedFeeds = failedFeedsRaw
+      .map((x) => (x && typeof x === "object" ? `${normalizeFailureName(x, "feed")} (${normalizeFailureError(x.error, "failed")})` : String(x)))
+      .filter(Boolean);
+    const warnings = (Array.isArray(rb.warnings) ? rb.warnings : [])
+      .map((w) => normalizeFailureError(w, ""))
+      .filter(Boolean);
+    const errors = (Array.isArray(rb.errors) ? rb.errors : [])
+      .map((e) => normalizeFailureError(e, ""))
+      .filter(Boolean);
     const ok = rb.success !== false;
+    const isOfflineDryRun = rb.mode === "offline_dry_run";
+    const modeLabel = isOfflineDryRun
+      ? "Offline Dry-Run Rollback"
+      : rb.dry_run
+        ? "Dry-Run Rollback"
+        : ok
+          ? "Live Rollback"
+          : "Live Rollback (Failed)";
 
-    const card = el("div", { class: `summary-card${ok ? "" : " err"}` }, [
+    const issueSummary = [
+      failedSubs.length > 0 ? `Failed subs: ${failedSubs.map((s) => `r/${s}`).join(", ")}` : "",
+      failedFeeds.length > 0 ? `Failed feeds: ${failedFeeds.join(", ")}` : "",
+      ...errors,
+      ...warnings,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+
+    const card = el("div", { class: `summary-card${ok ? (isOfflineDryRun ? " warn" : "") : " err"}` }, [
       el("div", { class: "summary-badges" }, [
-        el("span", { class: "badge badge-accent", text: rb.dry_run ? "Dry-Run Rollback" : "Live Rollback" }),
+        el("span", { class: "badge badge-accent", text: modeLabel }),
         el("span", { class: "badge", text: `Snapshot: ${rb.snapshot_id || ""}` }),
         rb.username ? el("span", { class: "badge", text: `u/${rb.username}` }) : null,
         el("span", { class: "badge badge-aes", text: `+ Restored (${restored.length})` }),
         el("span", { class: "badge badge-dom", text: `- Removed (${removed.length})` }),
         el("span", { class: "badge badge-cog", text: `Feeds (${restoredFeeds.length} restored / ${deletedFeeds.length} deleted)` }),
       ]),
+      isOfflineDryRun && rb.reason
+        ? el("div", { class: "meta-line", text: `Offline preview: ${rb.reason}` })
+        : null,
+      issueSummary ? el("div", { class: "summary-warn-box", text: issueSummary }) : null,
       buildRawJsonDetails(rb),
     ]);
     box.appendChild(card);
@@ -2404,14 +3481,15 @@
     await withButtonBusy("btn-launch-browser", "Launching...", async () => {
       try {
         const port = getCdpPort();
-        log.textContent = "Launching browser...";
+        log.textContent = `Launching browser on CDP port ${port}...`;
         const res = await apiPost("/api/launch-browser", { port, browser: preferred });
         log.textContent = JSON.stringify(res.launch || res, null, 2);
-        showToast("Browser CDP ready");
+        showToast("Browser CDP ready — sign in on reddit.com if needed.");
         await refreshStatus(true);
       } catch (err) {
-        log.textContent = `Launch error: ${formatFriendlyError(err.message)}`;
-        showToast(`Launch failed: ${err.message}`, "err");
+        const friendly = formatFriendlyError(err);
+        log.textContent = `Launch error: ${friendly}`;
+        showToast(`Launch failed: ${friendly}`, "err");
       }
     });
   }
@@ -2425,11 +3503,28 @@
 
   async function handleDiff() {
     const m = getEffectiveManifest();
+    const box = document.getElementById("diff-preview-box");
     if (!m) {
-      showToast("Load or generate a manifest first.", "err");
+      const msg = "Load or generate a manifest before previewing diff.";
+      if (box) {
+        renderConsoleErrorCard(box, "No Active Manifest", msg, [
+          el("button", {
+            type: "button",
+            class: "btn btn-primary btn-sm",
+            text: "Browse 17 Presets",
+            onclick: () => switchTab("gallery"),
+          }),
+          el("button", {
+            type: "button",
+            class: "btn btn-secondary btn-sm",
+            text: "Auto-Curate Lab",
+            onclick: () => switchTab("lab"),
+          }),
+        ]);
+      }
+      showToast(msg, "warn");
       return;
     }
-    const box = document.getElementById("diff-preview-box");
     clearNode(box);
     await withButtonBusy("btn-diff", "Computing...", async () => {
       try {
@@ -2439,20 +3534,63 @@
           prune: Boolean(document.getElementById("check-prune").checked),
           keep: getKeepList(),
           cdp_port: cdpPort,
+          offline_fallback: true,
         });
-        renderDiffCard(box, res.diff || {});
-        showToast("Computed live subscription diff");
+        const diff = res.diff || {};
+        renderDiffCard(box, diff);
+        if (diff.mode === "offline_preview" || diff.cdp_reachable === false) {
+          showToast("Showing offline diff preview (Reddit browser offline)", "warn");
+        } else {
+          showToast("Computed live subscription diff");
+        }
       } catch (err) {
-        box.appendChild(el("div", { class: "meta-line", text: `Diff error: ${formatFriendlyError(err.message)}` }));
-        showToast(`Diff error: ${err.message}`, "err");
+        const friendly = formatFriendlyError(err);
+        const actions = [
+          el("button", {
+            type: "button",
+            class: "btn btn-secondary btn-sm",
+            text: "Run Offline Dry-Run Instead",
+            onclick: () => handleSync(true),
+          }),
+        ];
+        if (isCdpOrAuthError(err)) {
+          actions.unshift(
+            el("button", {
+              type: "button",
+              class: "btn btn-primary btn-sm",
+              text: "Launch Browser",
+              onclick: () => handleLaunchBrowser(),
+            })
+          );
+        }
+        renderConsoleErrorCard(box, "Diff Unavailable", err, actions);
+        showToast(`Diff error: ${friendly}`, "err");
       }
     });
   }
 
   async function handleSync(dryRun) {
     const m = getEffectiveManifest();
+    const box = document.getElementById("diff-preview-box");
     if (!m) {
-      showToast("Load or generate a manifest first.", "err");
+      const msg = "Load or generate a manifest before syncing.";
+      if (box) {
+        renderConsoleErrorCard(box, "No Active Manifest", msg, [
+          el("button", {
+            type: "button",
+            class: "btn btn-primary btn-sm",
+            text: "Browse 17 Presets",
+            onclick: () => switchTab("gallery"),
+          }),
+          el("button", {
+            type: "button",
+            class: "btn btn-secondary btn-sm",
+            text: "Auto-Curate Lab",
+            onclick: () => switchTab("lab"),
+          }),
+        ]);
+      }
+      showToast(msg, "warn");
       return;
     }
     const prune = Boolean(document.getElementById("check-prune").checked);
@@ -2466,7 +3604,6 @@
       if (!confirmed) return;
     }
 
-    const box = document.getElementById("diff-preview-box");
     clearNode(box);
     const btnId = dryRun ? "btn-sync-dry" : "btn-sync-live";
     const busyText = dryRun ? "Running Dry-Run..." : "Syncing...";
@@ -2489,15 +3626,43 @@
             "err"
           );
         } else {
-          showToast(dryRun ? "Dry-run sync completed" : "Live sync completed");
+          showToast(
+            sync.mode === "offline_dry_run"
+              ? "Offline dry-run completed (no Reddit login required)"
+              : dryRun
+                ? "Dry-run sync completed"
+                : "Live sync completed"
+          );
         }
         if (!dryRun) {
           await loadSnapshots();
           await refreshStatus(true);
         }
       } catch (err) {
-        box.appendChild(el("div", { class: "meta-line", text: `Sync error: ${formatFriendlyError(err.message)}` }));
-        showToast(`Sync error: ${err.message}`, "err");
+        const friendly = formatFriendlyError(err);
+        const actions = [];
+        if (!dryRun) {
+          actions.push(
+            el("button", {
+              type: "button",
+              class: "btn btn-secondary btn-sm",
+              text: "Run Offline Dry-Run Instead",
+              onclick: () => handleSync(true),
+            })
+          );
+        }
+        if (isCdpOrAuthError(err)) {
+          actions.unshift(
+            el("button", {
+              type: "button",
+              class: "btn btn-primary btn-sm",
+              text: "Launch Browser",
+              onclick: () => handleLaunchBrowser(),
+            })
+          );
+        }
+        renderConsoleErrorCard(box, dryRun ? "Dry-Run Failed" : "Live Sync Failed", err, actions);
+        showToast(`Sync error: ${friendly}`, "err");
       }
     });
   }
@@ -2506,11 +3671,22 @@
     const wrap = document.getElementById("snapshots-table-wrap");
     if (!wrap) return;
     clearNode(wrap);
+    wrap.appendChild(el("div", { class: "meta-line", text: "Loading snapshots..." }));
     try {
       const res = await apiGet("/api/snapshots");
-      const snaps = res.snapshots || [];
+      clearNode(wrap);
+      const snaps = Array.isArray(res.snapshots) ? res.snapshots : [];
+      const warnings = Array.isArray(res.warnings) ? res.warnings.filter(Boolean) : [];
+      if (warnings.length > 0) {
+        wrap.appendChild(el("div", { class: "summary-warn-box", text: warnings.join(" · ") }));
+      }
       if (snaps.length === 0) {
-        wrap.appendChild(el("div", { class: "meta-line", text: "No pre-sync snapshots recorded yet." }));
+        wrap.appendChild(
+          buildEmptyState(
+            "No pre-sync snapshots recorded yet",
+            "Every live sync automatically creates a restorable pre-sync snapshot here so you can roll back with one click."
+          )
+        );
         return;
       }
       const table = el("table", {}, [
@@ -2558,7 +3734,18 @@
       ]);
       wrap.appendChild(table);
     } catch (err) {
-      wrap.appendChild(el("div", { class: "meta-line", text: `Snapshots error: ${err.message}` }));
+      clearNode(wrap);
+      const friendly = formatFriendlyError(err);
+      wrap.appendChild(
+        buildEmptyState("Could not load snapshots", friendly, [
+          el("button", {
+            type: "button",
+            class: "btn btn-secondary btn-sm",
+            text: "Retry",
+            onclick: () => loadSnapshots(),
+          }),
+        ])
+      );
     }
   }
 
@@ -2574,6 +3761,7 @@
     }
 
     await withButtonBusy(triggerBtn, dryRun ? "Previewing..." : "Rolling back...", async () => {
+      const box = document.getElementById("diff-preview-box");
       try {
         const cdpPort = getCdpPort();
         const res = await apiPost("/api/rollback", {
@@ -2581,11 +3769,12 @@
           dry_run: dryRun,
           cdp_port: cdpPort,
         });
-        const box = document.getElementById("diff-preview-box");
         const rb = res.rollback || res;
         renderRollbackCard(box, rb);
         if ((res && res.rollback && res.rollback.success === false) || (rb && rb.success === false)) {
           showToast(`Rollback finished with errors (${snapshotId}) — review details`, "err");
+        } else if (rb && rb.mode === "offline_dry_run") {
+          showToast(`Offline dry-run rollback previewed (${snapshotId})`, "warn");
         } else {
           showToast(dryRun ? `Dry-run rollback previewed (${snapshotId})` : `Rolled back to ${snapshotId}`);
         }
@@ -2594,7 +3783,30 @@
           await refreshStatus(true);
         }
       } catch (err) {
-        showToast(`Rollback failed: ${formatFriendlyError(err.message)}`, "err");
+        const friendly = formatFriendlyError(err);
+        const actions = [];
+        if (isCdpOrAuthError(err)) {
+          actions.push(
+            el("button", {
+              type: "button",
+              class: "btn btn-primary btn-sm",
+              text: "Launch Browser",
+              onclick: () => handleLaunchBrowser(),
+            })
+          );
+        }
+        if (!dryRun) {
+          actions.push(
+            el("button", {
+              type: "button",
+              class: "btn btn-secondary btn-sm",
+              text: "Preview Rollback Dry-Run",
+              onclick: () => handleRollback(snapshotId, true),
+            })
+          );
+        }
+        renderConsoleErrorCard(box, dryRun ? "Dry-Run Rollback Failed" : "Rollback Failed", err, actions);
+        showToast(`Rollback failed: ${friendly}`, "err");
       }
     });
   }
@@ -2642,7 +3854,24 @@
     }
 
     if (filtered.length === 0) {
-      grid.appendChild(el("div", { class: "meta-line", text: "No matching peer-reviewed sources found." }));
+      grid.appendChild(
+        buildEmptyState(
+          "No matching peer-reviewed sources found",
+          "Try clearing your search or switching back to All Sources.",
+          [
+            el("button", {
+              type: "button",
+              class: "btn btn-secondary btn-sm",
+              text: "Reset Search & Theme",
+              onclick: () => {
+                if (searchEl) searchEl.value = "";
+                state.aboutTheme = "all";
+                renderAboutView();
+              },
+            }),
+          ]
+        )
+      );
       return;
     }
 
@@ -2818,6 +4047,44 @@
     renderAboutReferences();
   }
 
+  function setAboutStatusBanner(kind, message, actions = []) {
+    const banner = document.getElementById("about-status-banner");
+    if (!banner) return;
+    clearNode(banner);
+    if (!message) {
+      banner.className = "easy-banner hidden";
+      return;
+    }
+    banner.className = `easy-banner ${kind}`;
+    banner.appendChild(el("div", { text: message }));
+    const validActions = (actions || []).filter(Boolean);
+    if (validActions.length > 0) {
+      banner.appendChild(el("div", { class: "summary-card-actions" }, validActions));
+    }
+  }
+
+  async function loadAndRenderAbout() {
+    if (!state.aboutData) {
+      setAboutStatusBanner("info", "Loading philosophy & peer-reviewed bibliography...");
+    }
+    try {
+      await ensureAboutLoaded();
+      setAboutStatusBanner("", "");
+      renderAboutView();
+    } catch (err) {
+      const friendly = formatFriendlyError(err);
+      setAboutStatusBanner("err", `Could not load philosophy data: ${friendly}`, [
+        el("button", {
+          type: "button",
+          class: "btn btn-secondary btn-sm",
+          text: "Retry",
+          onclick: () => loadAndRenderAbout(),
+        }),
+      ]);
+      showToast(`Failed to load philosophy data: ${friendly}`, "err");
+    }
+  }
+
   async function openAboutView(openerId = null) {
     state.aboutReturnFocusEl = document.activeElement || null;
     if (openerId) {
@@ -2837,12 +4104,7 @@
       topBtn.classList.add("active");
       topBtn.setAttribute("aria-pressed", "true");
     }
-    try {
-      await ensureAboutLoaded();
-      renderAboutView();
-    } catch (err) {
-      showToast(`Failed to load philosophy data: ${err.message}`, "err");
-    }
+    await loadAndRenderAbout();
     const closeBtn = document.getElementById("btn-about-close");
     if (closeBtn) closeBtn.focus();
   }
@@ -2904,8 +4166,27 @@
     document.querySelectorAll("#query-presets .chip-btn").forEach((chip) => {
       chip.addEventListener("click", () => {
         document.getElementById("input-query").value = chip.getAttribute("data-query") || "";
+        updateLabSourceStatus();
       });
     });
+
+    const handleStatusPillClick = () => {
+      if (state.aboutOpen) closeAboutView(false);
+      if (state.uiMode === "advanced") {
+        switchTab("console");
+        refreshStatusWithToast("btn-refresh-status", "Refreshing...");
+      } else {
+        const step2 = document.getElementById("easy-step-2");
+        if (step2 && typeof step2.scrollIntoView === "function") {
+          step2.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+        refreshStatusWithToast("easy-btn-check", "Checking...");
+      }
+    };
+    const pillCdp = document.getElementById("pill-cdp");
+    const pillAuth = document.getElementById("pill-auth");
+    if (pillCdp) pillCdp.addEventListener("click", handleStatusPillClick);
+    if (pillAuth) pillAuth.addEventListener("click", handleStatusPillClick);
 
     document.getElementById("btn-mode-easy").addEventListener("click", () => setUiMode("easy"));
     document.getElementById("btn-mode-advanced").addEventListener("click", () => setUiMode("advanced"));
@@ -2936,10 +4217,10 @@
     document.getElementById("easy-preset-search").addEventListener("input", renderEasyPresets);
     document.getElementById("easy-btn-launch").addEventListener("click", handleEasyLaunch);
     document.getElementById("easy-btn-check").addEventListener("click", () =>
-      withButtonBusy("easy-btn-check", "Checking...", () => refreshStatus(true))
+      refreshStatusWithToast("easy-btn-check", "Checking...")
     );
     document.getElementById("easy-btn-preview").addEventListener("click", handleEasyPreview);
-    document.getElementById("easy-btn-apply").addEventListener("click", handleEasyApply);
+    document.getElementById("easy-btn-apply").addEventListener("click", () => handleEasyApply(false));
     importInput.addEventListener("change", () => {
       const file = importInput.files && importInput.files[0];
       importInput.value = "";
@@ -2950,28 +4231,77 @@
     document.getElementById("btn-export-manifest").addEventListener("click", exportManifest);
     document.getElementById("btn-quick-audit").addEventListener("click", () => {
       switchTab("analytics");
-      auditActiveManifest();
+      auditActiveManifest(false);
     });
     document.getElementById("btn-quick-inspect").addEventListener("click", () => switchTab("inspector"));
     document.getElementById("btn-quick-console").addEventListener("click", () => switchTab("console"));
 
     document.getElementById("btn-generate").addEventListener("click", handleGenerate);
+    const themeToggleBtn = document.getElementById("btn-theme-toggle");
+    if (themeToggleBtn) {
+      themeToggleBtn.addEventListener("click", () => {
+        const current =
+          (document.documentElement &&
+            typeof document.documentElement.getAttribute === "function" &&
+            document.documentElement.getAttribute("data-theme")) ||
+          "light";
+        applyTheme(current === "dark" ? "light" : "dark");
+      });
+    }
+    for (const inputId of ["input-github-user", "input-workspace", "input-query"]) {
+      const inputEl = document.getElementById(inputId);
+      if (inputEl) {
+        inputEl.addEventListener("input", updateLabSourceStatus);
+        inputEl.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            handleGenerate();
+          }
+        });
+      }
+    }
     document.getElementById("inspector-search").addEventListener("input", renderInspector);
     document.getElementById("inspector-pillar").addEventListener("change", renderInspector);
     document.getElementById("inspector-tier").addEventListener("change", renderInspector);
     document.getElementById("btn-inspector-reset").addEventListener("click", resetToOriginalManifest);
-    document.getElementById("btn-inspector-add-sub").addEventListener("click", () => {
+
+    const submitAddSub = () => {
       const subInput = document.getElementById("inspector-add-sub");
       const pillarSel = document.getElementById("inspector-add-pillar");
       const tierSel = document.getElementById("inspector-add-tier");
-      addSubredditToManifest(subInput.value, pillarSel.value, tierSel.value);
-      subInput.value = "";
-    });
-    document.getElementById("btn-inspector-add-feed").addEventListener("click", () => {
+      if (addSubredditToManifest(subInput.value, pillarSel.value, tierSel.value)) {
+        subInput.value = "";
+      }
+    };
+    document.getElementById("btn-inspector-add-sub").addEventListener("click", submitAddSub);
+    const addSubInput = document.getElementById("inspector-add-sub");
+    if (addSubInput) {
+      addSubInput.addEventListener("input", () => setInspectorEditorFeedback(""));
+      addSubInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          submitAddSub();
+        }
+      });
+    }
+
+    const submitAddFeed = () => {
       const feedInput = document.getElementById("inspector-new-feed-name");
-      addCustomFeedToManifest(feedInput.value);
-      feedInput.value = "";
-    });
+      if (addCustomFeedToManifest(feedInput.value)) {
+        feedInput.value = "";
+      }
+    };
+    document.getElementById("btn-inspector-add-feed").addEventListener("click", submitAddFeed);
+    const newFeedInput = document.getElementById("inspector-new-feed-name");
+    if (newFeedInput) {
+      newFeedInput.addEventListener("input", () => setInspectorEditorFeedback(""));
+      newFeedInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          submitAddFeed();
+        }
+      });
+    }
 
     document.getElementById("gallery-search").addEventListener("input", renderPresetGallery);
     document.getElementById("btn-mixer-add").addEventListener("click", () => {
@@ -2979,14 +4309,24 @@
     });
     document.getElementById("btn-mix-blend").addEventListener("click", handleMixBlend);
     document.getElementById("btn-mix-clear").addEventListener("click", () => {
+      const hadItems = Object.keys(state.mixerWeights).length > 0;
       state.mixerWeights = {};
       renderMixerList();
+      renderPresetGallery();
+      const mixBanner = document.getElementById("mixer-result-banner");
+      if (mixBanner) {
+        mixBanner.className = "result-banner hidden";
+        clearNode(mixBanner);
+      }
+      if (hadItems) showToast("Cleared mixer", "info");
     });
 
     document.getElementById("btn-audit-manifest").addEventListener("click", () => auditActiveManifest(false));
     document.getElementById("btn-audit-live").addEventListener("click", auditLiveAccount);
 
-    document.getElementById("input-cdp-port").addEventListener("change", () => {
+    const cdpPortInput = document.getElementById("input-cdp-port");
+    cdpPortInput.addEventListener("input", () => setCdpPortError(""));
+    cdpPortInput.addEventListener("change", () => {
       try {
         getCdpPort();
         refreshStatus(true);
@@ -2996,7 +4336,7 @@
     });
     document.getElementById("btn-launch-browser").addEventListener("click", handleLaunchBrowser);
     document.getElementById("btn-refresh-status").addEventListener("click", () =>
-      withButtonBusy("btn-refresh-status", "Refreshing...", () => refreshStatus(true))
+      refreshStatusWithToast("btn-refresh-status", "Refreshing...")
     );
     document.getElementById("btn-diff").addEventListener("click", handleDiff);
     document.getElementById("btn-sync-dry").addEventListener("click", () => handleSync(true));
@@ -3005,6 +4345,12 @@
       withButtonBusy("btn-refresh-snapshots", "Refreshing...", loadSnapshots)
     );
 
+    const confirmModal = document.getElementById("studio-confirm-modal");
+    if (confirmModal) {
+      confirmModal.addEventListener("click", (ev) => {
+        if (ev.target === confirmModal) resolveConfirmation(false);
+      });
+    }
     document.getElementById("btn-confirm-proceed").addEventListener("click", () => resolveConfirmation(true));
     document.getElementById("btn-confirm-cancel").addEventListener("click", () => resolveConfirmation(false));
 
@@ -3054,6 +4400,16 @@
   }
 
   async function init() {
+    let savedTheme = "light";
+    try {
+      if (localStorage.getItem("rcurator.theme") === "dark") {
+        savedTheme = "dark";
+      }
+    } catch (_) {
+      savedTheme = "light";
+    }
+    applyTheme(savedTheme);
+
     let savedMode = "easy";
     try {
       if (localStorage.getItem("rcurator.uiMode") === "advanced") {
@@ -3067,8 +4423,13 @@
     setupRatioSliders();
     setupResumeDropzone();
     setupEvents();
+    updateLabSourceStatus();
+    updateEasyReadiness();
+    updateLabDiscoverHint();
     renderInspector();
     renderMixerList();
+    renderAnalyticsEmptyState();
+    renderConsoleDiffEmptyState(document.getElementById("diff-preview-box"));
     updateEasyExportButtons();
     await refreshStatus(false);
     await loadPresets();

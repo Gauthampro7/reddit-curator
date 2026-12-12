@@ -1048,6 +1048,382 @@ class TestStudioFrontend(unittest.TestCase):
             const okToasts = rack.querySelectorAll(".toast-ok");
             assert.equal(errToasts.length, 1, "Failed rollback must emit an err toast");
             assert.equal(okToasts.length, 0, "Failed rollback must not emit an ok toast");
+            assert.ok(diffBox.textContent.includes("r/badsub"), "Failed rollback card must surface failed subreddit");
+            assert.ok(!diffBox.textContent.includes("[object Object]"), "Rollback card must not render [object Object]");
+            """
+        )
+
+    def test_dom_id_bindings_theme_contrast_and_favicon_invariants(self) -> None:
+        html_ids = set(re.findall(r'\bid="([^"]+)"', self.index_html))
+        js_ids = set(re.findall(r'getElementById\("([^"]+)"\)', self.app_js))
+        self.assertEqual(sorted(js_ids - html_ids), [], "Every JS getElementById must exist in index.html")
+
+        self.assertIn('rel="icon"', self.index_html)
+        self.assertNotIn("background: #131926", self.styles_css, "Toast must not hardcode dark background in light mode")
+        self.assertIn(".donut-score-text", self.styles_css)
+        self.assertIn(".donut-track", self.styles_css)
+        self.assertNotIn('fill: "#e6edf7"', self.app_js, "Donut score text must use theme-aware CSS class")
+        self.assertNotIn('stroke: "#1f2937"', self.app_js, "Donut tracks must use theme-aware CSS class")
+
+    def test_easy_offline_apply_guidance_and_malformed_json_import(self) -> None:
+        self._run_node_scenario(
+            r"""
+            const syncCalls = [];
+            const h = createStudioHarness(async (path, opts) => {
+              if (path.startsWith("/api/status")) {
+                return {
+                  body: {
+                    ok: true,
+                    csrf_token: "tok",
+                    cdp_port: 9222,
+                    cdp_connected: false,
+                    authenticated: false,
+                    mode: "offline",
+                    status_hint: "Launch Reddit Browser to sync live.",
+                    username: null,
+                    browsers: [{ browser_id: "chromium", name: "Chromium" }],
+                  },
+                };
+              }
+              if (path === "/api/presets") {
+                return {
+                  body: {
+                    presets: [
+                      {
+                        id: "systems_engineering",
+                        name: "Systems Engineering",
+                        description: "Desc",
+                        anchor_count: 1,
+                        domain_priming_count: 1,
+                        custom_feeds_count: 0,
+                        golden_ratio_distribution: {},
+                        preview_subreddits: ["rust"],
+                      },
+                    ],
+                  },
+                };
+              }
+              if (path === "/api/presets/systems_engineering") {
+                return {
+                  body: {
+                    name: "Systems Engineering",
+                    anchor_subreddits: [{ name: "unixporn", category: "aesthetic_leisure" }],
+                    domain_priming_subreddits: [{ name: "rust", category: "domain_priming" }],
+                    custom_feeds: [],
+                  },
+                };
+              }
+              if (path === "/api/audit") {
+                return {
+                  body: {
+                    audit: {
+                      composite_health_score: 91,
+                      golden_ratio_fidelity_score: 95.2,
+                      actual_velocity_distribution_pct: { aesthetic_leisure: 40, cognitive_curiosity: 35, domain_priming: 25 },
+                      target_distribution_pct: { aesthetic_leisure: 40, cognitive_curiosity: 35, domain_priming: 25 },
+                      per_subreddit_shares: [],
+                      recommendations: [],
+                    },
+                  },
+                };
+              }
+              if (path === "/api/import-manifest") {
+                return {
+                  status: 400,
+                  body: {
+                    ok: false,
+                    error: "Manifest JSON must contain at least one subreddit.",
+                    code: "INVALID_MANIFEST",
+                    hint: "Include anchor_subreddits, domain_priming_subreddits, or custom_feeds.",
+                  },
+                };
+              }
+              if (path === "/api/sync") {
+                syncCalls.push(JSON.parse(opts.body));
+                return {
+                  body: {
+                    sync: {
+                      dry_run: true,
+                      mode: "offline_dry_run",
+                      cdp_reachable: false,
+                      subscriptions: { subscribed: ["unixporn", "rust"], already_subscribed: [], failed: [] },
+                      custom_feeds: {},
+                    },
+                  },
+                };
+              }
+              if (path === "/api/snapshots") return { body: { snapshots: [], warnings: [] } };
+              return { body: {} };
+            });
+
+            await h.boot();
+
+            // Select preset
+            h.document.getElementById("easy-preset-grid").querySelector(".easy-preset-card").click();
+            await flushMicrotasks();
+
+            // Clicking Apply while offline must NOT fire POST /api/sync blindly — shows inline guidance
+            h.document.getElementById("easy-btn-apply").click();
+            await flushMicrotasks();
+            assert.equal(syncCalls.length, 0, "Offline Apply must guide user before hitting POST /api/sync");
+            const applyBanner = h.document.getElementById("easy-apply-result");
+            assert.ok(applyBanner.classList.contains("warn"));
+            assert.ok(applyBanner.textContent.includes("not connected"));
+            assert.ok(applyBanner.textContent.includes("Preview Offline"));
+
+            // Clicking Preview Offline button inside the guidance banner runs offline dry-run
+            const previewBtn = applyBanner.querySelectorAll("button").find((b) => b.textContent.includes("Preview Offline"));
+            assert.ok(previewBtn);
+            previewBtn.click();
+            await flushMicrotasks();
+            assert.equal(syncCalls.length, 1);
+            assert.equal(syncCalls[0].dry_run, true);
+
+            // Malformed JSON syntax shows persistent inline feedback in #easy-import-feedback
+            const importInput = h.document.getElementById("import-manifest-input");
+            importInput.files = [{ name: "broken.json", size: 20, text: async () => "{bad json" }];
+            importInput.dispatchEvent({ type: "change", target: importInput });
+            await flushMicrotasks();
+            const feedback = h.document.getElementById("easy-import-feedback");
+            assert.ok(!feedback.classList.contains("hidden"));
+            assert.ok(feedback.textContent.includes("Invalid JSON file"));
+
+            // Valid JSON syntax rejected by backend schema surfaces backend hint
+            importInput.files = [{ name: "empty_obj.json", size: 2, text: async () => "{}" }];
+            importInput.dispatchEvent({ type: "change", target: importInput });
+            await flushMicrotasks();
+            assert.ok(feedback.textContent.includes("anchor_subreddits"));
+            """
+        )
+
+    def test_csrf_auto_retry_toast_cap_and_offline_diff_rollback_fallbacks(self) -> None:
+        self._run_node_scenario(
+            r"""
+            let csrfRotated = false;
+            let diffAttempts = 0;
+            const diffPayloads = [];
+            const h = createStudioHarness(async (path, opts) => {
+              if (path.startsWith("/api/status")) {
+                return {
+                  body: {
+                    ok: true,
+                    csrf_token: csrfRotated ? "tok-new" : "tok-old",
+                    cdp_port: 9222,
+                    cdp_connected: false,
+                    authenticated: false,
+                    ontology_subreddit_count: 300,
+                    presets_count: 17,
+                    browsers: [],
+                  },
+                };
+              }
+              if (path === "/api/presets") {
+                return {
+                  body: {
+                    presets: [
+                      { id: "systems_engineering", name: "Systems", description: "", anchor_count: 1, domain_priming_count: 1, custom_feeds_count: 0, golden_ratio_distribution: {}, preview_subreddits: ["rust"] },
+                    ],
+                  },
+                };
+              }
+              if (path === "/api/presets/systems_engineering") {
+                return {
+                  body: {
+                    name: "Systems",
+                    anchor_subreddits: [{ name: "unixporn", category: "aesthetic_leisure" }],
+                    domain_priming_subreddits: [{ name: "rust", category: "domain_priming" }],
+                    custom_feeds: [],
+                  },
+                };
+              }
+              if (path === "/api/audit") {
+                return {
+                  body: {
+                    audit: {
+                      composite_health_score: 89.4,
+                      golden_ratio_fidelity_score: 93.1,
+                      actual_velocity_distribution_pct: { aesthetic_leisure: 40, cognitive_curiosity: 35, domain_priming: 25 },
+                      target_distribution_pct: { aesthetic_leisure: 40, cognitive_curiosity: 35, domain_priming: 25 },
+                      per_subreddit_shares: [],
+                      recommendations: [],
+                    },
+                  },
+                };
+              }
+              if (path === "/api/diff") {
+                diffAttempts += 1;
+                if (opts.headers["X-Curator-Token"] === "tok-old") {
+                  csrfRotated = true;
+                  return {
+                    status: 403,
+                    body: { ok: false, error: "Forbidden: invalid X-Curator-Token.", code: "INVALID_CSRF", hint: "Reload status." },
+                  };
+                }
+                diffPayloads.push(JSON.parse(opts.body));
+                return {
+                  body: {
+                    diff: {
+                      mode: "offline_preview",
+                      cdp_reachable: false,
+                      reason: "CDP port 9222 is closed.",
+                      warnings: ["Offline preview only."],
+                      to_subscribe: ["unixporn", "rust"],
+                      already_subscribed: [],
+                      to_unsubscribe: [],
+                      unmanaged_kept: [],
+                      custom_feeds: {},
+                    },
+                  },
+                };
+              }
+              if (path === "/api/snapshots") {
+                return {
+                  body: {
+                    snapshots: [
+                      { snapshot_id: "snap_off", manifest_name: "Systems", created_at: "2026-12-01", username: "tester", subscriptions_count: 2, custom_feeds_count: 0 },
+                    ],
+                    warnings: ["Skipped 1 corrupted snapshot file."],
+                  },
+                };
+              }
+              if (path === "/api/rollback") {
+                return {
+                  body: {
+                    rollback: {
+                      mode: "offline_dry_run",
+                      cdp_reachable: false,
+                      reason: "Browser CDP offline — showing snapshot contents.",
+                      snapshot_id: "snap_off",
+                      dry_run: true,
+                      restored_subscriptions: ["unixporn", "rust"],
+                      removed_subscriptions: [],
+                      restored_custom_feeds: {},
+                      deleted_custom_feeds: [],
+                      success: true,
+                    },
+                  },
+                };
+              }
+              if (path === "/api/generate") {
+                return {
+                  body: {
+                    manifest: {
+                      name: "My Custom Diet",
+                      anchor_subreddits: [{ name: "unixporn", category: "aesthetic_leisure" }],
+                      domain_priming_subreddits: [{ name: "rust", category: "domain_priming" }],
+                      custom_feeds: [],
+                      curation_provenance: {
+                        diet_health: {
+                          composite_health_score: 92.0,
+                          golden_ratio_fidelity_score: 96.4,
+                          actual_velocity_distribution_pct: { aesthetic_leisure: 40, cognitive_curiosity: 35, domain_priming: 25 },
+                          target_distribution_pct: { aesthetic_leisure: 40, cognitive_curiosity: 35, domain_priming: 25 },
+                          per_subreddit_shares: [],
+                          recommendations: [],
+                        },
+                      },
+                    },
+                    evidences_count: 2,
+                    sources_used: ["query"],
+                    warnings: [],
+                  },
+                };
+              }
+              return { body: {} };
+            });
+
+            await h.boot();
+
+            // Analytics empty state rendered on initial boot (not blank)
+            assert.ok(h.document.getElementById("svg-donut-container").textContent.includes("No diet audit loaded"));
+
+            // Snapshots warnings surfaced visibly
+            assert.ok(h.document.getElementById("snapshots-table-wrap").textContent.includes("Skipped 1 corrupted snapshot"));
+
+            // Load preset, then Preview Diff -> auto-retries CSRF on 403 INVALID_CSRF and renders Offline Preview
+            h.document.getElementById("easy-preset-grid").querySelector(".easy-preset-card").click();
+            await flushMicrotasks();
+
+            h.document.getElementById("btn-diff").click();
+            await flushMicrotasks();
+            assert.equal(diffAttempts, 2, "apiPost must auto-refresh CSRF once on 403 INVALID_CSRF");
+            assert.equal(diffPayloads[0].offline_fallback, true);
+            const diffBox = h.document.getElementById("diff-preview-box");
+            assert.ok(diffBox.textContent.includes("Offline Preview"));
+
+            // Dry-Run rollback renders Offline Dry-Run Rollback cleanly
+            const dryRbBtn = h.document.getElementById("snapshots-table-wrap").querySelectorAll("button").find((b) => b.textContent === "Dry-Run");
+            dryRbBtn.click();
+            await flushMicrotasks();
+            assert.ok(diffBox.textContent.includes("Offline Dry-Run Rollback"));
+
+            // Generate surfaces golden_ratio_fidelity_score in result banner
+            h.document.getElementById("input-query").value = "rust";
+            h.document.getElementById("btn-generate").click();
+            await flushMicrotasks();
+            assert.ok(h.document.getElementById("lab-result-banner").textContent.includes("96.4%"));
+
+            // Toast stack stays capped at <= 4 even after many events
+            for (let i = 0; i < 6; i++) {
+              h.document.getElementById("btn-reset-ratio").click();
+            }
+            const toasts = h.document.getElementById("toast-rack").querySelectorAll(".toast");
+            assert.ok(toasts.length <= 4, `Expected <= 4 stacked toasts, got ${toasts.length}`);
+            """
+        )
+
+    def test_preset_load_race_guard_and_inspector_validation_preserves_input(self) -> None:
+        self._run_node_scenario(
+            r"""
+            let resolveSlowPreset;
+            const h = createStudioHarness(async (path) => {
+              if (path.startsWith("/api/status")) return { body: { ok: true, csrf_token: "tok", cdp_port: 9222, browsers: [] } };
+              if (path === "/api/presets") {
+                return {
+                  body: {
+                    presets: [
+                      { id: "slow_preset", name: "Slow Preset", description: "", anchor_count: 1, domain_priming_count: 0, custom_feeds_count: 0, golden_ratio_distribution: {}, preview_subreddits: ["slow"] },
+                      { id: "fast_preset", name: "Fast Preset", description: "", anchor_count: 1, domain_priming_count: 0, custom_feeds_count: 0, golden_ratio_distribution: {}, preview_subreddits: ["fast"] },
+                    ],
+                  },
+                };
+              }
+              if (path === "/api/presets/slow_preset") {
+                return await new Promise((resolve) => {
+                  resolveSlowPreset = () =>
+                    resolve({ body: { name: "Slow Preset", anchor_subreddits: [{ name: "slow", category: "aesthetic_leisure" }], domain_priming_subreddits: [], custom_feeds: [] } });
+                });
+              }
+              if (path === "/api/presets/fast_preset") {
+                return { body: { name: "Fast Preset", anchor_subreddits: [{ name: "fast", category: "aesthetic_leisure" }], domain_priming_subreddits: [], custom_feeds: [] } };
+              }
+              if (path === "/api/audit") {
+                return { body: { audit: { composite_health_score: 85, actual_velocity_distribution_pct: {}, target_distribution_pct: {}, per_subreddit_shares: [], recommendations: [] } } };
+              }
+              if (path === "/api/snapshots") return { body: { snapshots: [] } };
+              return { body: {} };
+            });
+
+            await h.boot();
+            const cards = h.document.getElementById("easy-preset-grid").querySelectorAll(".easy-preset-card");
+            const slowCard = cards.find((c) => c.textContent.includes("Slow Preset"));
+            const fastCard = cards.find((c) => c.textContent.includes("Fast Preset"));
+
+            // Click slow then fast; resolve slow AFTER fast -> fast must remain active
+            slowCard.click();
+            fastCard.click();
+            await flushMicrotasks();
+            assert.equal(h.document.getElementById("active-manifest-name").textContent, "Fast Preset");
+            resolveSlowPreset();
+            await flushMicrotasks();
+            assert.equal(h.document.getElementById("active-manifest-name").textContent, "Fast Preset", "Stale preset response must be ignored");
+
+            // Invalid subreddit in Inspector preserves input value and displays inline feedback
+            const addInput = h.document.getElementById("inspector-add-sub");
+            addInput.value = "bad sub!!";
+            h.document.getElementById("btn-inspector-add-sub").click();
+            assert.equal(addInput.value, "bad sub!!", "Invalid subreddit input must not be wiped");
+            assert.ok(!h.document.getElementById("inspector-editor-feedback").classList.contains("hidden"));
             """
         )
 

@@ -320,17 +320,29 @@ class TestPyprojectAndParser(unittest.TestCase):
     def test_cli_value_parsers(self) -> None:
         self.assertEqual(reddit_curator.parse_ratio("40,35,25"), (40, 35, 25))
         self.assertEqual(reddit_curator.parse_ratio("80,70,50"), (40, 35, 25))
-        with self.assertRaises(ValueError):
-            reddit_curator.parse_ratio("40,60")
+        for bad_ratio in ("40,60", "nan,35,25", "inf,35,25", "-10,60,50", "0,0,0", "a,b,c"):
+            with self.assertRaises(ValueError):
+                reddit_curator.parse_ratio(bad_ratio)
         self.assertEqual(
             reddit_curator.parse_mix_spec("systems_engineering:0.6,rust_and_compilers:0.4"),
             {"systems_engineering": 0.6, "rust_and_compilers": 0.4},
         )
-        with self.assertRaises(ValueError):
-            reddit_curator.parse_mix_spec("systems_engineering:0")
+        for bad_mix in (
+            "",
+            "systems_engineering:0",
+            "systems_engineering:-1",
+            "systems_engineering:nan",
+            "systems_engineering:inf",
+            "systems_engineering:abc",
+            "no_colon_here",
+            ":0.5",
+        ):
+            with self.assertRaises(ValueError):
+                reddit_curator.parse_mix_spec(bad_mix)
         self.assertEqual(reddit_curator.validate_tier1_count(3), 3)
-        with self.assertRaises(ValueError):
-            reddit_curator.validate_tier1_count(2)
+        for bad_k in (2, 0, -5, True):
+            with self.assertRaises(ValueError):
+                reddit_curator.validate_tier1_count(bad_k)
 
 
 class TestOfflineCLIModes(unittest.TestCase):
@@ -690,6 +702,134 @@ class TestOfflineCLIModes(unittest.TestCase):
         with mock.patch("reddit_curator.os.access", return_value=False):
             resolved = reddit_curator.resolve_snapshots_dir()
         self.assertEqual(resolved, Path.home() / ".config" / "reddit-curator" / "snapshots")
+
+    def test_agent_argparse_errors_and_keyboard_interrupt_emit_clean_output(self) -> None:
+        # Argparse errors in --agent mode emit strict JSON on stdout with exit code 2
+        for bad_argv in (
+            ["--unknown-flag", "--agent"],
+            ["--port", "notanint", "--agent"],
+            ["bad_subcommand", "--agent"],
+        ):
+            code, out, err = self._run_cli(bad_argv)
+            self.assertEqual(code, 2)
+            self.assertEqual(err, "")
+            payload = json.loads(out)
+            self.assertFalse(payload["success"])
+            self.assertIn("error", payload)
+
+        # KeyboardInterrupt returns exit code 130 without traceback
+        with mock.patch("reddit_curator._dispatch", side_effect=KeyboardInterrupt()):
+            code_h, out_h, err_h = self._run_cli(["doctor"])
+            self.assertEqual(code_h, 130)
+            self.assertEqual(out_h, "")
+            self.assertIn("Interrupted", err_h)
+
+            code_a, out_a, err_a = self._run_cli(["doctor", "--agent"])
+            self.assertEqual(code_a, 130)
+            self.assertEqual(err_a, "")
+            payload_a = json.loads(out_a)
+            self.assertFalse(payload_a["success"])
+            self.assertIn("cancelled", payload_a["error"].lower())
+
+    def test_conflicting_flags_early_validation_malformed_json_and_dir_output(self) -> None:
+        # Early validation rejects invalid --ratio and --tier1-count even on --preset --audit
+        for bad_argv in (
+            ["--preset", "systems_engineering", "--ratio", "nan,35,25", "--audit", "--agent"],
+            ["--preset", "systems_engineering", "--tier1-count", "2", "--audit", "--agent"],
+            ["--preset", "systems_engineering", "--from-workspace", ".", "--agent"],
+            ["--manifest", "manifest.example.json", "--query", "rust", "--agent"],
+            ["--validate", "--mix", "systems_engineering:1.0", "--agent"],
+            ["--from-workspace", "/nonexistent_dir_xyz_999", "--agent"],
+            ["--from-resume", "/nonexistent_resume_xyz_999.pdf", "--agent"],
+        ):
+            code, out, _ = self._run_cli(bad_argv)
+            self.assertEqual(code, 1, f"Expected exit 1 for {bad_argv}")
+            payload = json.loads(out)
+            self.assertFalse(payload["success"])
+            self.assertTrue(payload["error"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            bad_json = tmp / "broken.json"
+            bad_json.write_text("{not valid json", encoding="utf-8")
+            arr_json = tmp / "array.json"
+            arr_json.write_text("[1, 2, 3]", encoding="utf-8")
+
+            for bad_file in (bad_json, arr_json):
+                code, out, _ = self._run_cli(["--manifest", str(bad_file), "--audit", "--agent"])
+                self.assertEqual(code, 1)
+                payload = json.loads(out)
+                self.assertFalse(payload["success"])
+                self.assertIn(str(bad_file), payload["error"])
+
+            # --output pointing to a directory fails cleanly
+            code_dir, out_dir, _ = self._run_cli(
+                ["--preset", "systems_engineering", "--output", str(tmp), "--agent"]
+            )
+            self.assertEqual(code_dir, 1)
+            self.assertIn("directory", json.loads(out_dir)["error"].lower())
+
+    def test_doctor_exit_code_and_status_on_core_failure_and_readonly_snapshots(self) -> None:
+        closed_port = _find_closed_port()
+        with (
+            mock.patch("reddit_curator._load_ontology", side_effect=FileNotFoundError("ontology missing")),
+            mock.patch("reddit_curator.BrowserLauncher.detect_browsers", return_value=[]),
+            mock.patch("reddit_curator.os.access", return_value=False),
+        ):
+            code_a, out_a, _ = self._run_cli(["doctor", "--port", str(closed_port), "--agent"])
+            self.assertEqual(code_a, 1)
+            rep = json.loads(out_a)
+            self.assertFalse(rep["core_ok"])
+            self.assertEqual(rep["status"], "error")
+            self.assertFalse(rep["snapshots"]["writable"])
+            self.assertTrue(any("not writable" in h for h in rep["hints"]))
+
+            code_h, out_h, _ = self._run_cli(["doctor", "--port", str(closed_port)])
+            self.assertEqual(code_h, 1)
+            self.assertIn("ERROR", out_h)
+            self.assertIn("ontology missing", out_h)
+
+    def test_rollback_missing_snapshot_fails_before_cdp_and_partial_failure_returns_nonzero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            snaps_dir = Path(tmpdir) / "empty_snaps"
+            with (
+                mock.patch.object(reddit_curator, "SNAPSHOTS_DIR", snaps_dir),
+                mock.patch("reddit_curator.acquire_reddit_session") as m_acq,
+            ):
+                code, out, _ = self._run_cli(["--rollback", "latest", "--agent"])
+                self.assertEqual(code, 1)
+                m_acq.assert_not_called()
+                payload = json.loads(out)
+                self.assertFalse(payload["success"])
+                self.assertIn("No snapshots found", payload["error"])
+
+        # Partial rollback failure returns exit code 1
+        fake_session = RedditSessionData(
+            username="tester",
+            access_token="tok",
+            target_id="tab1",
+            ws_url="ws://127.0.0.1:9222/devtools/page/tab1",
+        )
+        with (
+            mock.patch("reddit_curator.SnapshotManager.load_snapshot", return_value={"snapshot_id": "snap_1"}),
+            mock.patch("reddit_curator.acquire_reddit_session", return_value=fake_session),
+            mock.patch(
+                "reddit_curator.SnapshotManager.rollback",
+                return_value={
+                    "snapshot_id": "snap_1",
+                    "username": "tester",
+                    "dry_run": False,
+                    "restored_subscriptions": [],
+                    "removed_subscriptions": [],
+                    "deleted_custom_feeds": [],
+                    "failed_subscriptions": [{"name": "rust", "status_code": 500, "error": "fail"}],
+                    "success": False,
+                },
+            ),
+        ):
+            code_fail, out_fail, _ = self._run_cli(["--rollback", "snap_1", "--agent"])
+            self.assertEqual(code_fail, 1)
+            self.assertFalse(json.loads(out_fail)["success"])
 
 
 class TestMockedCDPEndToEnd(unittest.TestCase):
@@ -1204,6 +1344,66 @@ class TestInteractiveWizard(unittest.TestCase):
         self.assertIn("Failed Feeds (1)", rb_txt)
         self.assertIn("feedx", rb_txt)
         self.assertIn("Failed Deletions", rb_txt)
+
+    def test_wizard_validation_retries_dir_save_trailing_comma_and_keyboard_interrupt(self) -> None:
+        from rcurator.cdp_client import CDPError
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            out_file = tmp / "saved_fallback.json"
+            answers = iter(
+                [
+                    "9",                                  # invalid mode -> retry
+                    "3",                                  # Mode 3: Mixer
+                    "nan,35,25",                          # invalid ratio -> retry
+                    "abc,def,ghi",                        # invalid ratio -> retry
+                    "40,35,25",                           # valid ratio
+                    "not_a_number",                       # invalid tier1 -> retry
+                    "2",                                  # < 3 -> retry
+                    "16",                                 # valid tier1
+                    "1:inf",                              # non-finite weight -> retry
+                    "1:0.6,2:0.4,",                       # trailing comma -> valid!
+                    str(tmp),                             # directory path -> rejected & re-prompt
+                    "skip",                               # skip initial save
+                    "2",                                  # Live sync -> triggers CDPError
+                    "9",                                  # invalid fallback choice -> retry
+                    "2",                                  # fallback: save manifest
+                    str(out_file),                        # valid save path
+                ]
+            )
+            stream = io.StringIO()
+
+            def failing_sync(_manifest, _dry_run, _port):
+                raise CDPError("CDP closed")
+
+            res = run_wizard(
+                input_fn=lambda _: next(answers),
+                output_stream=stream,
+                snapshots_dir=tmp / "snaps",
+                sync_callback=failing_sync,
+            )
+            self.assertEqual(res["action"], "save")
+            self.assertEqual(res["saved_path"], str(out_file))
+            self.assertTrue(out_file.is_file())
+            text = stream.getvalue()
+            self.assertIn("is a directory", text)
+            self.assertIn("Invalid ratio", text)
+            self.assertIn("Invalid count", text)
+            self.assertIn("Please enter 1, 2, or 3.", text)
+            self.assertIn(f"Saved manifest to {out_file}", text)
+
+            # KeyboardInterrupt cleanly cancels wizard
+            def raise_kb(_prompt: str) -> str:
+                raise KeyboardInterrupt()
+
+            kb_stream = io.StringIO()
+            res_kb = run_wizard(
+                input_fn=raise_kb,
+                output_stream=kb_stream,
+                snapshots_dir=tmp / "snaps",
+            )
+            self.assertEqual(res_kb["action"], "cancelled")
+            self.assertIn("Wizard cancelled.", kb_stream.getvalue())
 
 
 if __name__ == "__main__":

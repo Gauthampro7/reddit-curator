@@ -14,6 +14,7 @@ import tomllib
 from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 from rcurator.nlp.tokenizer import (
     ALL_STOPWORDS,
@@ -473,14 +474,20 @@ def is_secret_filename(filename: str) -> bool:
     return False
 
 
-def _read_text_safe(fpath: Path) -> str | None:
+def _read_text_safe(
+    fpath: Path, stats: dict[str, int] | None = None
+) -> str | None:
     """Read up to MAX_FILE_BYTES as UTF-8 text; return None if binary or unreadable."""
     try:
         with fpath.open("rb") as fh:
             raw = fh.read(MAX_FILE_BYTES)
     except OSError:
+        if stats is not None:
+            stats["skipped_unreadable_files"] = stats.get("skipped_unreadable_files", 0) + 1
         return None
     if b"\x00" in raw:
+        if stats is not None:
+            stats["skipped_binary_files"] = stats.get("skipped_binary_files", 0) + 1
         return None
     return scrub_url_userinfo(raw.decode("utf-8", errors="replace"))
 
@@ -491,9 +498,13 @@ class WorkspaceScanner:
     def __init__(self, known_phrases: Iterable[str] | None = None) -> None:
         phrases = list(known_phrases) if known_phrases is not None else load_ontology_phrases()
         self._tokenizer = TechnicalTokenizer(phrases)
+        self.last_warnings: list[str] = []
+        self.last_diagnostics: dict[str, Any] = {}
 
     def scan(self, path: Path | str) -> list[SignalEvidence]:
         """Scan a local directory safely and return extracted SignalEvidence items."""
+        self.last_warnings = []
+        self.last_diagnostics = {}
         target = Path(path)
         if target.is_symlink():
             raise PermissionError(f"Refusing to scan symlink root: {target}")
@@ -508,16 +519,36 @@ class WorkspaceScanner:
             raise FileNotFoundError(f"Workspace path does not exist: {resolved}")
         if not resolved.is_dir():
             raise ValueError(f"Workspace path is not a directory: {resolved}")
+        if not os.access(resolved, os.R_OK | os.X_OK):
+            raise PermissionError(f"Permission denied reading workspace directory: {resolved}")
 
         evidences: list[SignalEvidence] = []
         ext_counts: Counter[str] = Counter()
         visited_inodes: set[tuple[int, int]] = set()
+        stats: dict[str, int] = {
+            "files_scanned": 0,
+            "skipped_permission_errors": 0,
+            "skipped_symlinks": 0,
+            "skipped_binary_files": 0,
+            "skipped_unreadable_files": 0,
+            "skipped_secrets": 0,
+        }
+        walk_errors: list[str] = []
+
+        def _on_walk_error(exc: OSError) -> None:
+            stats["skipped_permission_errors"] += 1
+            if len(walk_errors) < 5:
+                bad_path = getattr(exc, "filename", None) or str(exc)
+                walk_errors.append(str(bad_path))
 
         root_stat = os.lstat(resolved)
         visited_inodes.add((root_stat.st_dev, root_stat.st_ino))
         files_seen = 0
+        truncated = False
 
-        for dirpath, dirnames, filenames in os.walk(resolved, topdown=True, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(
+            resolved, topdown=True, followlinks=False, onerror=_on_walk_error
+        ):
             kept_dirs: list[str] = []
             for dname in sorted(dirnames):
                 if dname in SKIP_DIR_NAMES or dname.startswith(".curator_"):
@@ -526,10 +557,19 @@ class WorkspaceScanner:
                 try:
                     st = os.lstat(dpath)
                 except OSError:
+                    stats["skipped_permission_errors"] += 1
                     continue
-                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                if stat.S_ISLNK(st.st_mode):
+                    stats["skipped_symlinks"] += 1
                     continue
-                if _is_resolved_sensitive(dpath.resolve(), home, home_blocked_dirs):
+                if not stat.S_ISDIR(st.st_mode):
+                    continue
+                try:
+                    resolved_dir = dpath.resolve()
+                except OSError:
+                    stats["skipped_permission_errors"] += 1
+                    continue
+                if _is_resolved_sensitive(resolved_dir, home, home_blocked_dirs):
                     continue
                 inode = (st.st_dev, st.st_ino)
                 if inode in visited_inodes:
@@ -540,26 +580,62 @@ class WorkspaceScanner:
 
             for fname in sorted(filenames):
                 if files_seen >= MAX_FILES:
+                    truncated = True
                     break
                 fpath = Path(dirpath) / fname
                 try:
                     st = os.lstat(fpath)
                 except OSError:
+                    stats["skipped_unreadable_files"] += 1
                     continue
-                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                if stat.S_ISLNK(st.st_mode):
+                    stats["skipped_symlinks"] += 1
+                    continue
+                if not stat.S_ISREG(st.st_mode):
                     continue
                 if is_secret_filename(fname):
+                    stats["skipped_secrets"] += 1
                     continue
 
                 files_seen += 1
                 rel_path = scrub_url_userinfo(fpath.relative_to(resolved).as_posix())
                 self._record_extension(fname, ext_counts)
-                self._process_file(fpath, fname, rel_path, evidences)
+                self._process_file(fpath, fname, rel_path, evidences, stats)
 
             if files_seen >= MAX_FILES:
+                truncated = True
                 break
 
         self._emit_extension_evidences(ext_counts, evidences)
+
+        stats["files_scanned"] = files_seen
+        if truncated:
+            self.last_warnings.append(
+                f"Workspace scan reached the {MAX_FILES}-file safety cap; results reflect the first {MAX_FILES} files."
+            )
+        if stats["skipped_permission_errors"] > 0:
+            self.last_warnings.append(
+                f"Skipped {stats['skipped_permission_errors']} unreadable directory(ies) due to permission/OS errors."
+            )
+        if stats["skipped_unreadable_files"] > 0:
+            self.last_warnings.append(
+                f"Skipped {stats['skipped_unreadable_files']} unreadable file(s) due to permission/OS errors."
+            )
+        if files_seen == 0:
+            self.last_warnings.append(
+                "Workspace directory contained no scannable files; no workspace signals were extracted."
+            )
+        elif not evidences:
+            self.last_warnings.append(
+                "No recognizable technical signals were extracted from the scanned workspace files."
+            )
+
+        self.last_diagnostics = {
+            **stats,
+            "truncated": truncated,
+            "evidences_count": len(evidences),
+            "walk_error_samples": walk_errors,
+        }
         return evidences
 
     @staticmethod
@@ -613,6 +689,7 @@ class WorkspaceScanner:
         fname: str,
         rel_path: str,
         evidences: list[SignalEvidence],
+        stats: dict[str, int] | None = None,
     ) -> None:
         low_name = fname.lower()
         low_rel = rel_path.lower()
@@ -622,40 +699,42 @@ class WorkspaceScanner:
         self._extract_dotfile_signals(low_name, low_rel, detail, evidences)
 
         if Path(low_name).suffix in BINARY_EXTENSIONS:
+            if stats is not None:
+                stats["skipped_binary_files"] = stats.get("skipped_binary_files", 0) + 1
             return
 
         if low_name == "pyproject.toml":
-            text = _read_text_safe(fpath)
+            text = _read_text_safe(fpath, stats)
             if text is not None:
                 self._extract_pyproject(text, detail, evidences)
             return
 
         if low_name.startswith("requirements") and low_name.endswith(".txt"):
-            text = _read_text_safe(fpath)
+            text = _read_text_safe(fpath, stats)
             if text is not None:
                 self._extract_requirements(text, detail, evidences)
             return
 
         if low_name == "cargo.toml":
-            text = _read_text_safe(fpath)
+            text = _read_text_safe(fpath, stats)
             if text is not None:
                 self._extract_cargo(text, detail, evidences)
             return
 
         if low_name == "package.json":
-            text = _read_text_safe(fpath)
+            text = _read_text_safe(fpath, stats)
             if text is not None:
                 self._extract_package_json(text, detail, evidences)
             return
 
         if low_name == "go.mod":
-            text = _read_text_safe(fpath)
+            text = _read_text_safe(fpath, stats)
             if text is not None:
                 self._extract_go_mod(text, detail, evidences)
             return
 
         if low_name == "cmakelists.txt":
-            text = _read_text_safe(fpath)
+            text = _read_text_safe(fpath, stats)
             if text is not None:
                 self._extract_cmake(text, detail, evidences)
             return
@@ -665,7 +744,7 @@ class WorkspaceScanner:
             or low_name.startswith("dockerfile.")
             or low_name.endswith(".container")
         ):
-            text = _read_text_safe(fpath)
+            text = _read_text_safe(fpath, stats)
             if text is not None:
                 self._extract_containerfile(text, low_name, detail, evidences)
             return
@@ -682,44 +761,44 @@ class WorkspaceScanner:
             return
 
         if low_name.endswith((".yml", ".yaml")):
-            text = _read_text_safe(fpath)
+            text = _read_text_safe(fpath, stats)
             if text is not None:
                 self._extract_yaml_infra(text, low_name, low_rel, detail, evidences)
             return
 
         suffix = Path(low_name).suffix
         if suffix == ".py":
-            text = _read_text_safe(fpath)
+            text = _read_text_safe(fpath, stats)
             if text is not None:
                 self._extract_python_imports(text, detail, evidences)
             return
 
         if suffix == ".rs":
-            text = _read_text_safe(fpath)
+            text = _read_text_safe(fpath, stats)
             if text is not None:
                 self._extract_rust_imports(text, detail, evidences)
             return
 
         if suffix == ".go":
-            text = _read_text_safe(fpath)
+            text = _read_text_safe(fpath, stats)
             if text is not None:
                 self._extract_go_imports(text, detail, evidences)
             return
 
         if suffix in {".c", ".h", ".cpp", ".cc", ".cxx", ".hpp"}:
-            text = _read_text_safe(fpath)
+            text = _read_text_safe(fpath, stats)
             if text is not None:
                 self._extract_cpp_includes(text, detail, evidences)
             return
 
         if suffix in {".ts", ".tsx", ".js", ".jsx", ".mjs"}:
-            text = _read_text_safe(fpath)
+            text = _read_text_safe(fpath, stats)
             if text is not None:
                 self._extract_js_imports(text, detail, evidences)
             return
 
         if suffix in {".md", ".markdown", ".rst", ".txt"} or low_name.startswith("readme"):
-            text = _read_text_safe(fpath)
+            text = _read_text_safe(fpath, stats)
             if text is not None:
                 self._extract_markdown_doc(text, detail, evidences)
 
@@ -948,7 +1027,7 @@ class WorkspaceScanner:
     ) -> None:
         try:
             tree = ast.parse(text)
-        except SyntaxError:
+        except (SyntaxError, ValueError, RecursionError):
             return
         stdlib = sys.stdlib_module_names
         seen: set[str] = set()

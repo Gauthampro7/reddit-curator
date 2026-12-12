@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any
@@ -152,12 +153,12 @@ class BipartitePPRScorer:
         concept_masses: dict[int, float] = {}
         for term, q_w in q_weights.items():
             c_idx = self.concept_index.get(term)
-            if c_idx is not None and q_w > 0.0:
+            if c_idx is not None and math.isfinite(q_w) and q_w > 0.0:
                 concept_masses[c_idx] = q_w * idf.get(term, 1.0)
 
         sub_masses: dict[int, float] = {}
         for sname, lex_val in lexical_res.lexical_scores.items():
-            if lex_val > 0.0 and sname in self.sub_index:
+            if math.isfinite(lex_val) and lex_val > 0.0 and sname in self.sub_index:
                 sub_masses[self.sub_index[sname]] = lex_val
 
         total_c_mass = sum(concept_masses.values())

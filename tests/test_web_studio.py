@@ -1299,6 +1299,664 @@ class TestWebStudioHardeningAndBackend(unittest.TestCase):
             finally:
                 ro_root.chmod(0o755)
 
+    def test_structured_error_envelopes_methods_and_favicon(self) -> None:
+        real_backend = DefaultStudioBackend(project_root=REPO_ROOT)
+        server, _ = self._start_server(real_backend)
+        try:
+            port = server.server_port
+            csrf = server.csrf_token
+
+            # Forged Host -> 403 INVALID_HOST
+            st_host, body_host = self._http_json(
+                port, "GET", "/api/status", csrf, headers={"Host": "evil.example:8420"}
+            )
+            self.assertEqual(st_host, 403)
+            self.assertFalse(body_host["ok"])
+            self.assertEqual(body_host["code"], "INVALID_HOST")
+            self.assertTrue(body_host.get("hint"))
+
+            # Forged Origin on GET -> 403 INVALID_ORIGIN
+            st_orig, body_orig = self._http_json(
+                port, "GET", "/api/status", csrf, headers={"Origin": "https://evil.example"}
+            )
+            self.assertEqual(st_orig, 403)
+            self.assertEqual(body_orig["code"], "INVALID_ORIGIN")
+            self.assertTrue(body_orig.get("hint"))
+
+            # Missing CSRF -> 403 INVALID_CSRF
+            st_csrf, body_csrf = self._http_json(
+                port, "POST", "/api/audit", "", raw_body=b"{}"
+            )
+            self.assertEqual(st_csrf, 403)
+            self.assertEqual(body_csrf["code"], "INVALID_CSRF")
+            self.assertIn("X-Curator-Token", body_csrf["hint"])
+
+            # GET /favicon.ico -> 204 No Content
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/favicon.ico", headers={"Host": f"127.0.0.1:{port}"})
+            fav_resp = conn.getresponse()
+            fav_resp.read()
+            self.assertEqual(fav_resp.status, 204)
+            conn.close()
+
+            # HEAD /api/status -> 200 with empty body
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("HEAD", "/api/status", headers={"Host": f"127.0.0.1:{port}"})
+            head_resp = conn.getresponse()
+            head_body = head_resp.read()
+            self.assertEqual(head_resp.status, 200)
+            self.assertEqual(head_body, b"")
+            conn.close()
+
+            # OPTIONS /api/sync -> 204 with Allow header
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("OPTIONS", "/api/sync", headers={"Host": f"127.0.0.1:{port}"})
+            opt_resp = conn.getresponse()
+            opt_resp.read()
+            self.assertEqual(opt_resp.status, 204)
+            self.assertIn("POST", opt_resp.getheader("Allow", ""))
+            conn.close()
+
+            # Wrong HTTP method on known routes -> 405 METHOD_NOT_ALLOWED
+            st_get_sync, body_get_sync = self._http_json(port, "GET", "/api/sync", csrf)
+            self.assertEqual(st_get_sync, 405)
+            self.assertEqual(body_get_sync["code"], "METHOD_NOT_ALLOWED")
+
+            st_post_presets, body_post_presets = self._http_json(
+                port, "POST", "/api/presets", csrf, raw_body=b"{}"
+            )
+            self.assertEqual(st_post_presets, 405)
+            self.assertEqual(body_post_presets["code"], "METHOD_NOT_ALLOWED")
+
+            for verb in ("PUT", "DELETE", "PATCH"):
+                st_v, body_v = self._http_json(port, verb, "/api/status", csrf)
+                self.assertEqual(st_v, 405)
+                self.assertEqual(body_v["code"], "METHOD_NOT_ALLOWED")
+                self.assertTrue(body_v.get("hint"))
+
+            # Unknown HTTP verb over raw socket returns JSON (never HTML)
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                raw_req = (
+                    f"FOOBAR /api/status HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                sock.sendall(raw_req)
+                chunks: list[bytes] = []
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                raw_resp = b"".join(chunks).decode("utf-8", errors="replace")
+            self.assertIn("application/json", raw_resp.lower())
+            self.assertIn("METHOD_NOT_ALLOWED", raw_resp)
+
+            # Trailing slash on API routes works seamlessly
+            st_slash, body_slash = self._http_json(port, "GET", "/api/presets/", csrf)
+            self.assertEqual(st_slash, 200)
+            self.assertEqual(len(body_slash["presets"]), 17)
+
+            # NaN in JSON body rejected cleanly -> 400 INVALID_JSON
+            st_nan, body_nan = self._http_json(
+                port, "POST", "/api/mix", csrf, raw_body=b'{"weights": {"systems_engineering": NaN}}'
+            )
+            self.assertEqual(st_nan, 400)
+            self.assertEqual(body_nan["code"], "INVALID_JSON")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_urllib3_raw_connection_errors_are_humanized(self) -> None:
+        from rcurator.cdp_client import CDPError
+
+        raw_urllib3_msg = (
+            "CDP request failed: HTTPConnectionPool(host='127.0.0.1', port=9222): "
+            "Max retries exceeded with url: /json/list (Caused by "
+            "NewConnectionError('<urllib3.connection.HTTPConnection object at 0x7f>: "
+            "Failed to establish a new connection: [Errno 111] Connection refused'))"
+        )
+        real_backend = DefaultStudioBackend(project_root=REPO_ROOT)
+        server, _ = self._start_server(real_backend)
+        try:
+            port = server.server_port
+            csrf = server.csrf_token
+            manifest_payload = {"anchor_subreddits": ["unixporn"]}
+
+            with patch("rcurator.cdp_client.acquire_reddit_session", side_effect=CDPError(raw_urllib3_msg)):
+                for route, req_body in (
+                    ("/api/sync", {"manifest": manifest_payload, "dry_run": False}),
+                    ("/api/diff", {"manifest": manifest_payload}),
+                    ("/api/audit", {"live": True}),
+                ):
+                    st, body = self._http_json(
+                        port, "POST", route, csrf, raw_body=json.dumps(req_body).encode("utf-8")
+                    )
+                    self.assertEqual(st, 503, f"Expected 503 on {route}: {body}")
+                    self.assertFalse(body["ok"])
+                    self.assertEqual(body["code"], "CDP_UNAVAILABLE")
+                    self.assertTrue(body.get("hint"))
+                    for forbidden in ("HTTPConnectionPool", "NewConnectionError", "urllib3", "Errno 111"):
+                        self.assertNotIn(forbidden, body["error"])
+
+                # Offline dry-run sync also humanizes its reason field
+                st_dry, body_dry = self._http_json(
+                    port,
+                    "POST",
+                    "/api/sync",
+                    csrf,
+                    raw_body=json.dumps({"manifest": manifest_payload, "dry_run": True}).encode("utf-8"),
+                )
+                self.assertEqual(st_dry, 200)
+                self.assertEqual(body_dry["sync"]["mode"], "offline_dry_run")
+                self.assertNotIn("HTTPConnectionPool", body_dry["sync"]["reason"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_status_modes_and_corrupt_ontology_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_ont = Path(tmpdir) / "bad_ontology.json"
+            bad_ont.write_text("{corrupt-json", encoding="utf-8")
+            backend = DefaultStudioBackend(project_root=REPO_ROOT, ontology_path=bad_ont)
+            server, _ = self._start_server(backend)
+            try:
+                port = server.server_port
+                csrf = server.csrf_token
+                with patch.object(backend, "_probe_cdp_passive", return_value=(False, False, None)):
+                    st, body = self._http_json(port, "GET", "/api/status", csrf)
+                self.assertEqual(st, 200)
+                self.assertEqual(body["mode"], "offline")
+                self.assertEqual(body["ontology_subreddit_count"], 0)
+                self.assertTrue(body.get("status_hint"))
+
+                with patch.object(backend, "_probe_cdp_passive", return_value=(True, False, None)):
+                    st2, body2 = self._http_json(port, "GET", "/api/status", csrf)
+                self.assertEqual(st2, 200)
+                self.assertEqual(body2["mode"], "cdp_unauthenticated")
+
+                st_ab, body_ab = self._http_json(port, "GET", "/api/about", csrf)
+                self.assertEqual(st_ab, 200)
+                self.assertEqual(body_ab["ontology_subreddit_count"], 0)
+
+                st_aud, body_aud = self._http_json(
+                    port,
+                    "POST",
+                    "/api/audit",
+                    csrf,
+                    raw_body=json.dumps({"manifest": {"anchor_subreddits": ["unixporn"]}}).encode("utf-8"),
+                )
+                self.assertEqual(st_aud, 503)
+                self.assertEqual(body_aud["code"], "ONTOLOGY_UNAVAILABLE")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_corrupt_presets_and_mix_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdir = Path(tmpdir) / "presets"
+            pdir.mkdir()
+            valid_preset = json.loads((REPO_ROOT / "presets" / "systems_engineering.json").read_text(encoding="utf-8"))
+            (pdir / "systems_engineering.json").write_text(json.dumps(valid_preset), encoding="utf-8")
+            (pdir / "corrupt_one.json").write_text("{broken json", encoding="utf-8")
+            (pdir / "list_not_dict.json").write_text("[1, 2, 3]", encoding="utf-8")
+
+            backend = DefaultStudioBackend(project_root=REPO_ROOT, presets_dir=pdir)
+            server, _ = self._start_server(backend)
+            try:
+                port = server.server_port
+                csrf = server.csrf_token
+
+                # list_presets skips corrupt and non-dict files cleanly
+                st_list, body_list = self._http_json(port, "GET", "/api/presets", csrf)
+                self.assertEqual(st_list, 200)
+                self.assertEqual([p["id"] for p in body_list["presets"]], ["systems_engineering"])
+
+                # Corrupt preset detail -> 422 CORRUPT_PRESET
+                st_cor, body_cor = self._http_json(port, "GET", "/api/presets/corrupt_one", csrf)
+                self.assertEqual(st_cor, 422)
+                self.assertEqual(body_cor["code"], "CORRUPT_PRESET")
+
+                # Non-dict preset detail -> 422 CORRUPT_PRESET
+                st_nd, body_nd = self._http_json(port, "GET", "/api/presets/list_not_dict", csrf)
+                self.assertEqual(st_nd, 422)
+                self.assertEqual(body_nd["code"], "CORRUPT_PRESET")
+
+                # Missing preset -> 404 PRESET_NOT_FOUND with hint
+                st_miss, body_miss = self._http_json(port, "GET", "/api/presets/does_not_exist", csrf)
+                self.assertEqual(st_miss, 404)
+                self.assertEqual(body_miss["code"], "PRESET_NOT_FOUND")
+                self.assertIn("/api/presets", body_miss["hint"])
+
+                # Mix validation edge cases
+                for bad_weights, expected_status, expected_code in (
+                    ({"systems_engineering": -1.0}, 400, "INVALID_PARAMETER"),
+                    ({"systems_engineering": True}, 400, "INVALID_PARAMETER"),
+                    ({"systems_engineering": 0.0}, 400, "INVALID_PARAMETER"),
+                    ({"nonexistent_preset": 1.0}, 404, "PRESET_NOT_FOUND"),
+                ):
+                    st_m, body_m = self._http_json(
+                        port,
+                        "POST",
+                        "/api/mix",
+                        csrf,
+                        raw_body=json.dumps({"weights": bad_weights}).encode("utf-8"),
+                    )
+                    self.assertEqual(st_m, expected_status, body_m)
+                    self.assertEqual(body_m["code"], expected_code)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_malformed_custom_manifest_import_and_schema_hints(self) -> None:
+        real_backend = DefaultStudioBackend(project_root=REPO_ROOT)
+        server, _ = self._start_server(real_backend)
+        try:
+            port = server.server_port
+            csrf = server.csrf_token
+
+            bad_payloads = [
+                {"foo": "bar"},
+                {"manifest": "not-an-object"},
+                {"manifest": {"name": "Empty"}},
+                {"manifest": {"anchor_subreddits": "unixporn"}},
+                {"manifest": {"anchor_subreddits": ["", "   ", {"name": ""}]}},
+                {"manifest": {"anchor_subreddits": ["unixporn"], "golden_ratio_distribution": {"aesthetic_leisure_target_pct": "bad"}}},
+            ]
+            for payload in bad_payloads:
+                st, body = self._http_json(
+                    port, "POST", "/api/import-manifest", csrf, raw_body=json.dumps(payload).encode("utf-8")
+                )
+                self.assertEqual(st, 400, f"Expected 400 for {payload!r}, got {st}: {body}")
+                self.assertEqual(body["code"], "INVALID_MANIFEST")
+                self.assertIn("anchor_subreddits", body["hint"])
+                self.assertIn("domain_priming_subreddits", body["hint"])
+                self.assertIn("custom_feeds", body["hint"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_corrupted_snapshots_and_rollback_offline_fallback(self) -> None:
+        from rcurator.cdp_client import CDPError
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sdir = Path(tmpdir)
+            good_snap = {
+                "snapshot_id": "snapshot_20261212T000000000000Z_tester",
+                "created_at": "2026-12-12T00:00:00+00:00",
+                "username": "tester",
+                "subscriptions_count": 2,
+                "custom_feeds_count": 1,
+                "subscriptions": ["unixporn", "Fedora"],
+                "custom_feeds": [{"feed_name": "systems_core", "subreddits": ["rust", "linux"]}],
+                "manifest_name": "Systems",
+            }
+            (sdir / "snapshot_20261212T000000000000Z_tester.json").write_text(
+                json.dumps(good_snap), encoding="utf-8"
+            )
+            (sdir / "snapshot_corrupt_bad.json").write_text("{not valid json", encoding="utf-8")
+
+            backend = DefaultStudioBackend(project_root=REPO_ROOT, snapshots_dir=sdir)
+            server, _ = self._start_server(backend)
+            try:
+                port = server.server_port
+                csrf = server.csrf_token
+
+                # GET /api/snapshots returns valid snapshot and warning for corrupted file
+                st_snaps, body_snaps = self._http_json(port, "GET", "/api/snapshots", csrf)
+                self.assertEqual(st_snaps, 200)
+                self.assertEqual(len(body_snaps["snapshots"]), 1)
+                self.assertEqual(len(body_snaps["warnings"]), 1)
+
+                # Corrupt snapshot rollback -> 422 CORRUPT_SNAPSHOT before touching CDP
+                with patch(
+                    "rcurator.cdp_client.acquire_reddit_session",
+                    side_effect=AssertionError("Should not touch CDP for corrupt snapshot"),
+                ):
+                    st_cor, body_cor = self._http_json(
+                        port,
+                        "POST",
+                        "/api/rollback",
+                        csrf,
+                        raw_body=json.dumps({"snapshot_id": "snapshot_corrupt_bad", "dry_run": False}).encode("utf-8"),
+                    )
+                self.assertEqual(st_cor, 422)
+                self.assertEqual(body_cor["code"], "CORRUPT_SNAPSHOT")
+
+                # Missing snapshot rollback -> 404 SNAPSHOT_NOT_FOUND before touching CDP
+                with patch(
+                    "rcurator.cdp_client.acquire_reddit_session",
+                    side_effect=AssertionError("Should not touch CDP for missing snapshot"),
+                ):
+                    st_miss, body_miss = self._http_json(
+                        port,
+                        "POST",
+                        "/api/rollback",
+                        csrf,
+                        raw_body=json.dumps({"snapshot_id": "missing_snap_999", "dry_run": True}).encode("utf-8"),
+                    )
+                self.assertEqual(st_miss, 404)
+                self.assertEqual(body_miss["code"], "SNAPSHOT_NOT_FOUND")
+
+                # Valid snapshot dry-run rollback while CDP offline -> 200 offline_dry_run preview
+                with patch("rcurator.cdp_client.acquire_reddit_session", side_effect=CDPError("CDP offline")):
+                    st_dry, body_dry = self._http_json(
+                        port,
+                        "POST",
+                        "/api/rollback",
+                        csrf,
+                        raw_body=json.dumps({"snapshot_id": "latest", "dry_run": True}).encode("utf-8"),
+                    )
+                self.assertEqual(st_dry, 200)
+                rb = body_dry["rollback"]
+                self.assertEqual(rb["mode"], "offline_dry_run")
+                self.assertFalse(rb["cdp_reachable"])
+                self.assertTrue(rb["success"])
+                self.assertEqual(rb["restored_subscriptions"], ["unixporn", "Fedora"])
+                self.assertIn("systems_core", rb["restored_custom_feeds"])
+                self.assertGreaterEqual(len(rb["warnings"]), 1)
+
+                # Valid snapshot LIVE rollback while CDP offline -> 503 CDP_UNAVAILABLE
+                with patch("rcurator.cdp_client.acquire_reddit_session", side_effect=CDPError("CDP offline")):
+                    st_live, body_live = self._http_json(
+                        port,
+                        "POST",
+                        "/api/rollback",
+                        csrf,
+                        raw_body=json.dumps({"snapshot_id": "latest", "dry_run": False}).encode("utf-8"),
+                    )
+                self.assertEqual(st_live, 503)
+                self.assertEqual(body_live["code"], "CDP_UNAVAILABLE")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_diff_offline_fallback_and_keep_string_parsing(self) -> None:
+        from rcurator.cdp_client import CDPError
+
+        real_backend = DefaultStudioBackend(project_root=REPO_ROOT)
+        server, _ = self._start_server(real_backend)
+        try:
+            port = server.server_port
+            csrf = server.csrf_token
+            manifest = {
+                "anchor_subreddits": ["r/unixporn"],
+                "domain_priming_subreddits": ["r/rust"],
+                "custom_feeds": [{"feed_name": "dev_core", "subreddits": ["r/linux"]}],
+            }
+
+            with patch("rcurator.cdp_client.acquire_reddit_session", side_effect=CDPError("CDP offline")):
+                st_off, body_off = self._http_json(
+                    port,
+                    "POST",
+                    "/api/diff",
+                    csrf,
+                    raw_body=json.dumps(
+                        {"manifest": manifest, "keep": "r/Fedora, unixporn", "offline_fallback": True}
+                    ).encode("utf-8"),
+                )
+            self.assertEqual(st_off, 200)
+            diff = body_off["diff"]
+            self.assertEqual(diff["mode"], "offline_preview")
+            self.assertFalse(diff["cdp_reachable"])
+            self.assertEqual(diff["to_subscribe"], ["unixporn", "rust"])
+            self.assertIn("dev_core", diff["custom_feeds"])
+            self.assertGreaterEqual(len(diff["warnings"]), 1)
+
+            # Invalid keep type -> 400 INVALID_PARAMETER
+            st_bad_keep, body_bad_keep = self._http_json(
+                port,
+                "POST",
+                "/api/diff",
+                csrf,
+                raw_body=json.dumps({"manifest": manifest, "keep": 12345}).encode("utf-8"),
+            )
+            self.assertEqual(st_bad_keep, 400)
+            self.assertEqual(body_bad_keep["code"], "INVALID_PARAMETER")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_generate_github_rate_limit_workspace_missing_and_online_skip(self) -> None:
+        from rcurator.cdp_client import CDPError
+
+        real_backend = DefaultStudioBackend(project_root=REPO_ROOT)
+        server, _ = self._start_server(real_backend)
+        try:
+            port = server.server_port
+            csrf = server.csrf_token
+
+            # GitHub rate limit as sole source -> 429 GITHUB_RATE_LIMITED with token hint
+            with patch(
+                "rcurator.sources.github.GitHubMiner.mine",
+                side_effect=RuntimeError("GitHub rate limited / forbidden (429) with no cache"),
+            ):
+                st_rl, body_rl = self._http_json(
+                    port,
+                    "POST",
+                    "/api/generate",
+                    csrf,
+                    raw_body=json.dumps({"github_username": "torvalds"}).encode("utf-8"),
+                )
+            self.assertEqual(st_rl, 429)
+            self.assertEqual(body_rl["code"], "GITHUB_RATE_LIMITED")
+            self.assertIn("token", body_rl["hint"].lower())
+
+            # GitHub rate limit WITH query -> graceful 200 degradation + warning
+            with patch(
+                "rcurator.sources.github.GitHubMiner.mine",
+                side_effect=RuntimeError("GitHub rate limited / forbidden (429) with no cache"),
+            ):
+                st_deg, body_deg = self._http_json(
+                    port,
+                    "POST",
+                    "/api/generate",
+                    csrf,
+                    raw_body=json.dumps({"github_username": "torvalds", "query": "rust linux"}).encode("utf-8"),
+                )
+            self.assertEqual(st_deg, 200)
+            self.assertIn("manifest", body_deg)
+            self.assertTrue(any("rate limit" in w.lower() for w in body_deg["warnings"]))
+
+            # Missing workspace under /tmp -> 400 WORKSPACE_NOT_FOUND
+            st_ws, body_ws = self._http_json(
+                port,
+                "POST",
+                "/api/generate",
+                csrf,
+                raw_body=json.dumps({"workspace_path": "/tmp/does_not_exist_rcurator_xyz_99999"}).encode("utf-8"),
+            )
+            self.assertEqual(st_ws, 400)
+            self.assertEqual(body_ws["code"], "WORKSPACE_NOT_FOUND")
+
+            # discover_online when CDP offline -> 200 with offline warning
+            with patch("rcurator.cdp_client.acquire_reddit_session", side_effect=CDPError("CDP offline")):
+                st_onl, body_onl = self._http_json(
+                    port,
+                    "POST",
+                    "/api/generate",
+                    csrf,
+                    raw_body=json.dumps({"query": "rust ebpf", "discover_online": True}).encode("utf-8"),
+                )
+            self.assertEqual(st_onl, 200)
+            self.assertTrue(any("online" in w.lower() for w in body_onl["warnings"]))
+
+            # tier1_count bool -> 400 INVALID_PARAMETER
+            st_bool, body_bool = self._http_json(
+                port,
+                "POST",
+                "/api/generate",
+                csrf,
+                raw_body=json.dumps({"query": "rust", "tier1_count": True}).encode("utf-8"),
+            )
+            self.assertEqual(st_bool, 400)
+            self.assertEqual(body_bool["code"], "INVALID_PARAMETER")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_concurrent_requests_and_live_mutation_conflict(self) -> None:
+        real_backend = DefaultStudioBackend(project_root=REPO_ROOT)
+        server, _ = self._start_server(real_backend)
+        try:
+            port = server.server_port
+            csrf = server.csrf_token
+
+            # Concurrent read/audit requests across 8 threads
+            results: list[int] = []
+            lock = threading.Lock()
+
+            def _worker(idx: int) -> None:
+                if idx % 2 == 0:
+                    st, _ = self._http_json(port, "GET", "/api/presets", csrf)
+                else:
+                    st, _ = self._http_json(
+                        port,
+                        "POST",
+                        "/api/audit",
+                        csrf,
+                        raw_body=json.dumps({"manifest": {"anchor_subreddits": ["unixporn"]}}).encode("utf-8"),
+                    )
+                with lock:
+                    results.append(st)
+
+            threads = [threading.Thread(target=_worker, args=(i,)) for i in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+            self.assertEqual(results, [200] * 8)
+
+            # Live sync mutation lock returns 409 OPERATION_IN_PROGRESS when another sync holds it
+            self.assertTrue(real_backend._mutation_lock.acquire(blocking=False))
+            try:
+                st_conflict, body_conflict = self._http_json(
+                    port,
+                    "POST",
+                    "/api/sync",
+                    csrf,
+                    raw_body=json.dumps(
+                        {"manifest": {"anchor_subreddits": ["unixporn"]}, "dry_run": False}
+                    ).encode("utf-8"),
+                )
+            finally:
+                real_backend._mutation_lock.release()
+            self.assertEqual(st_conflict, 409)
+            self.assertEqual(body_conflict["code"], "OPERATION_IN_PROGRESS")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_upload_resume_errors_and_following_exception_partial_failure(self) -> None:
+        from rcurator.cdp_client import CDPError
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            real_backend = DefaultStudioBackend(project_root=REPO_ROOT, snapshots_dir=Path(tmpdir))
+            server, _ = self._start_server(real_backend)
+            try:
+                port = server.server_port
+                csrf = server.csrf_token
+
+                # Empty upload -> 400 EMPTY_UPLOAD
+                st_empty, body_empty = self._http_json(
+                    port,
+                    "POST",
+                    "/api/upload-resume",
+                    csrf,
+                    raw_body=b"",
+                    headers={"Content-Type": "application/pdf", "X-Filename": "empty.pdf"},
+                )
+                self.assertEqual(st_empty, 400)
+                self.assertEqual(body_empty["code"], "EMPTY_UPLOAD")
+
+                # Multipart missing boundary -> 400 INVALID_MULTIPART
+                st_mp, body_mp = self._http_json(
+                    port,
+                    "POST",
+                    "/api/upload-resume",
+                    csrf,
+                    raw_body=b"not multipart",
+                    headers={"Content-Type": "multipart/form-data"},
+                )
+                self.assertEqual(st_mp, 400)
+                self.assertEqual(body_mp["code"], "INVALID_MULTIPART")
+
+                # Incomplete body / sudden client disconnect does not wedge server
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                    sock.sendall(
+                        (
+                            f"POST /api/audit HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port}\r\n"
+                            f"X-Curator-Token: {csrf}\r\n"
+                            f"Content-Type: application/json\r\n"
+                            f"Content-Length: 500\r\n"
+                            f"Connection: close\r\n\r\n"
+                            f"{{\"a\": 1"
+                        ).encode("ascii")
+                    )
+                    sock.shutdown(socket.SHUT_WR)
+                    chunks_p: list[bytes] = []
+                    while True:
+                        chunk_p = sock.recv(4096)
+                        if not chunk_p:
+                            break
+                        chunks_p.append(chunk_p)
+                    partial_resp = b"".join(chunks_p).decode("utf-8", errors="replace")
+                self.assertIn("INCOMPLETE_BODY", partial_resp)
+
+                # Server remains healthy immediately after abrupt disconnect
+                st_ok, _ = self._http_json(port, "GET", "/api/presets", csrf)
+                self.assertEqual(st_ok, 200)
+
+                # Live sync survives activate_following_feed raising CDPError (reports warning + keeps snapshot_id)
+                class _OkAPI:
+                    def __init__(self, token: str, username: str) -> None:
+                        pass
+
+                    def fetch_all_subscriptions(self) -> dict[str, Any]:
+                        return {}
+
+                    def fetch_custom_feeds(self) -> list[dict[str, Any]]:
+                        return []
+
+                    def sync_subscriptions(self, desired: list[str], **kwargs: Any) -> dict[str, Any]:
+                        return {
+                            "dry_run": False,
+                            "already_subscribed": [],
+                            "subscribed": list(desired),
+                            "unsubscribed": [],
+                            "kept_unmanaged": [],
+                            "failed": [],
+                        }
+
+                    def sync_custom_feeds(self, feeds: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+                        return {}
+
+                fake_sess = type(
+                    "Sess", (), {"access_token": "tok", "username": "u", "ws_url": "ws://127.0.0.1:9222/1"}
+                )()
+                with (
+                    patch("rcurator.cdp_client.acquire_reddit_session", return_value=fake_sess),
+                    patch("rcurator.reddit_api.RedditAPIClient", _OkAPI),
+                    patch("rcurator.cdp_client.activate_following_feed", side_effect=CDPError("tab closed")),
+                ):
+                    st_sync, body_sync = self._http_json(
+                        port,
+                        "POST",
+                        "/api/sync",
+                        csrf,
+                        raw_body=json.dumps(
+                            {"manifest": {"anchor_subreddits": ["unixporn"], "feed_mode": "following"}, "dry_run": False}
+                        ).encode("utf-8"),
+                    )
+                self.assertEqual(st_sync, 200)
+                self.assertIsNotNone(body_sync["sync"]["snapshot_id"])
+                self.assertTrue(body_sync["sync"]["has_failures"])
+                self.assertTrue(any("Following feed" in w for w in body_sync["sync"]["warnings"]))
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

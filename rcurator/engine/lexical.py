@@ -73,15 +73,25 @@ def _extract_evidence_fields(item: Any) -> tuple[str, float, str, str]:
     """Read (term, weight, source_type, source_detail) from SignalEvidence or dict."""
     if isinstance(item, dict):
         term = str(item.get("term") or item.get("raw_term") or "")
-        weight = float(item.get("weight", 1.0) or 0.0)
+        raw_w = item.get("weight", 1.0)
         source_type = str(item.get("source_type") or "query").strip().lower()
         source_detail = str(item.get("source_detail") or "").strip()
     else:
         term = str(getattr(item, "term", "") or getattr(item, "raw_term", "") or "")
-        weight = float(getattr(item, "weight", 1.0) or 0.0)
+        raw_w = getattr(item, "weight", 1.0)
         source_type = str(getattr(item, "source_type", "query") or "query").strip().lower()
         source_detail = str(getattr(item, "source_detail", "") or "").strip()
-    return term, max(0.0, weight), source_type, source_detail
+
+    if raw_w is None or isinstance(raw_w, bool):
+        weight = 0.0
+    else:
+        try:
+            weight = float(raw_w)
+        except (TypeError, ValueError):
+            weight = 0.0
+        if not math.isfinite(weight) or weight < 0.0:
+            weight = 0.0
+    return term, weight, source_type, source_detail
 
 
 def _normalize_evidence_terms(

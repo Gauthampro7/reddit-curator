@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+import threading
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -27,6 +29,22 @@ class PresetMixer:
     ) -> None:
         self.ontology = ontology or OntologyRepository.load()
         self.presets_dir = Path(presets_dir) if presets_dir is not None else DEFAULT_PRESETS_DIR
+        self._lock = threading.RLock()
+        self._lexical_scorer: LexicalScorer | None = None
+        self._ppr_scorer: BipartitePPRScorer | None = None
+        self._optimizer: GoldenRatioOptimizer | None = None
+
+    def _get_scorers(
+        self,
+    ) -> tuple[LexicalScorer, BipartitePPRScorer, GoldenRatioOptimizer]:
+        with self._lock:
+            if self._lexical_scorer is None:
+                self._lexical_scorer = LexicalScorer(self.ontology)
+            if self._ppr_scorer is None:
+                self._ppr_scorer = BipartitePPRScorer(self.ontology, self._lexical_scorer)
+            if self._optimizer is None:
+                self._optimizer = GoldenRatioOptimizer(self.ontology)
+            return self._lexical_scorer, self._ppr_scorer, self._optimizer
 
     def _resolve_preset_path(self, preset_name: str) -> Path:
         raw = str(preset_name).strip()
@@ -42,7 +60,9 @@ class PresetMixer:
         if not candidate.is_relative_to(base_dir):
             raise ValueError(f"Preset path escapes presets directory: {preset_name!r}")
         if not candidate.is_file():
-            raise FileNotFoundError(f"Preset not found: {raw!r} in {base_dir}")
+            available = sorted(p.stem for p in base_dir.glob("*.json")) if base_dir.is_dir() else []
+            hint = f" Available: {', '.join(available[:10])}" if available else ""
+            raise FileNotFoundError(f"Preset not found: {raw!r} in {base_dir}.{hint}")
         return candidate
 
     def mix(
@@ -51,20 +71,50 @@ class PresetMixer:
         target_ratio: tuple[int, int, int] = (40, 35, 25),
         tier1_count: int = 18,
     ) -> dict[str, Any]:
-        if not weights:
+        if not isinstance(weights, dict) or not weights:
             raise ValueError("weights must contain at least one preset")
 
+        warnings: list[str] = []
         positive: dict[str, float] = {}
+        seen_clean: set[str] = set()
         for k, v in weights.items():
-            val = float(v)
-            if val > 0.0:
-                clean_k = str(k).strip()
-                if clean_k.endswith(".json"):
-                    clean_k = clean_k[:-5]
-                positive[clean_k] = positive.get(clean_k, 0.0) + val
+            if not isinstance(k, str) or not k.strip():
+                raise ValueError(f"Preset name cannot be empty: {k!r}")
+            if isinstance(v, bool):
+                raise ValueError(f"Preset weight for {k!r} must be a finite non-negative number, got {v!r}")
+            try:
+                val = float(v)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Preset weight for {k!r} must be a finite non-negative number, got {v!r}"
+                ) from exc
+            if not math.isfinite(val):
+                raise ValueError(
+                    f"Preset weight for {k!r} must be a finite non-negative number, got {v!r}"
+                )
+            if val < 0.0:
+                raise ValueError(
+                    f"Preset weight for {k!r} must be non-negative, got {val}"
+                )
+
+            clean_k = k.strip()
+            if clean_k.endswith(".json"):
+                clean_k = clean_k[:-5]
+            if not clean_k:
+                raise ValueError(f"Preset name cannot be empty: {k!r}")
+
+            if val == 0.0:
+                warnings.append(f"Ignored zero-weight preset '{clean_k}'.")
+                continue
+            if clean_k in seen_clean:
+                warnings.append(
+                    f"Duplicate preset '{clean_k}' weights were summed before normalization."
+                )
+            seen_clean.add(clean_k)
+            positive[clean_k] = positive.get(clean_k, 0.0) + val
 
         total_w = sum(positive.values())
-        if total_w <= 0.0:
+        if total_w <= 0.0 or not math.isfinite(total_w):
             raise ValueError("Total preset mix weight must be > 0")
 
         norm_weights = {k: v / total_w for k, v in sorted(positive.items())}
@@ -73,7 +123,10 @@ class PresetMixer:
         preset_manifests: dict[str, dict[str, Any]] = {}
         for pname in norm_weights:
             path = self._resolve_preset_path(pname)
-            raw_data = json.loads(path.read_text(encoding="utf-8"))
+            try:
+                raw_data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError(f"Preset {pname!r} is corrupted or unreadable: {exc}") from exc
             preset_manifests[pname] = normalize_manifest(raw_data, self.ontology)
 
         # Direct convex membership scores & per-preset attribution
@@ -112,7 +165,7 @@ class PresetMixer:
         }
 
         # Seed Personalized PageRank with ontology concepts + direct preset membership
-        lexical_scorer = LexicalScorer(self.ontology)
+        lexical_scorer, ppr_scorer, optimizer = self._get_scorers()
         synthetic_evidences: list[dict[str, Any]] = []
         for pname, pw in norm_weights.items():
             for sname in per_sub_preset_breakdown:
@@ -149,7 +202,6 @@ class PresetMixer:
             source_artifacts=lex_res.source_artifacts,
         )
 
-        ppr_scorer = BipartitePPRScorer(self.ontology, lexical_scorer)
         graph_res = ppr_scorer.score(seeded_lex_res)
 
         # Fused mix relevance combining convex preset membership + graph proximity
@@ -167,7 +219,6 @@ class PresetMixer:
                 0.70 + 0.30 * rho
             )
 
-        optimizer = GoldenRatioOptimizer(self.ontology)
         opt_res = optimizer.optimize(
             fused_relevance=fused_mix_relevance,
             lexical_scores=direct_norm,
@@ -216,4 +267,5 @@ class PresetMixer:
             top_terms_override=top_terms_override,
             custom_source_breakdown=dict(per_sub_preset_breakdown),
             custom_routing_notes=routing_notes,
+            warnings=warnings,
         )

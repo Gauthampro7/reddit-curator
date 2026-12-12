@@ -379,11 +379,16 @@ def load_ontology_phrases(ontology_path: Path | None = None) -> list[str]:
         return []
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return []
 
-    subreddits = data.get("subreddits", {})
-    entries = subreddits.values() if isinstance(subreddits, dict) else subreddits
+    if isinstance(data, list):
+        entries = data
+    elif isinstance(data, dict):
+        subreddits = data.get("subreddits", {})
+        entries = subreddits.values() if isinstance(subreddits, dict) else subreddits
+    else:
+        return []
     if not isinstance(entries, Iterable):
         return []
 
@@ -406,6 +411,10 @@ def load_ontology_phrases(ontology_path: Path | None = None) -> list[str]:
 
 def canonicalize_token(token: str) -> str:
     """Normalize a single technical token while preserving significant punctuation."""
+    if not isinstance(token, str):
+        if token is None:
+            return ""
+        token = str(token)
     cleaned = token.strip(_EDGE_STRIP_CHARS)
     while cleaned.endswith(".") and len(cleaned) > 1:
         cleaned = cleaned[:-1]
@@ -525,7 +534,7 @@ class TechnicalTokenizer:
 
     def tokenize(self, text: str) -> list[tuple[str, float]]:
         """Tokenize text into weighted (canonical_term, weight) tuples."""
-        if not text:
+        if not text or not isinstance(text, str):
             return []
 
         stream = self._extract_word_stream(text)
@@ -595,7 +604,7 @@ def tokenize_technical_text(
     max_ngram: int = 3,
 ) -> list[tuple[str, float]]:
     """Deterministic technical lexer emitting weighted tokens and ontology phrases."""
-    if not text or not text.strip():
+    if not text or not isinstance(text, str) or not text.strip():
         return []
 
     primary_tokens: list[str] = []

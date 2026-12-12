@@ -18,6 +18,7 @@ from rcurator.sources.types import SignalEvidence
 from rcurator.sources.workspace import scrub_url_userinfo
 
 MAX_RESUME_BYTES = 15 * 1024 * 1024  # 15 MB cap
+MAX_DECOMPRESSED_STREAM_BYTES = 20 * 1024 * 1024  # 20 MB cap per PDF stream
 MAX_BFRANGE_ENTRIES = 4096
 SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({".pdf", ".md", ".markdown", ".txt", ".tex"})
 
@@ -237,10 +238,12 @@ def _decompress_stream(dict_bytes: bytes | None, stream_bytes: bytes) -> bytes:
 
     data = stream_bytes
     try:
-        data = zlib.decompress(stream_bytes)
+        decomp = zlib.decompressobj()
+        data = decomp.decompress(stream_bytes, MAX_DECOMPRESSED_STREAM_BYTES)
     except zlib.error:
         try:
-            data = zlib.decompress(stream_bytes, -zlib.MAX_WBITS)
+            decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+            data = decomp.decompress(stream_bytes, MAX_DECOMPRESSED_STREAM_BYTES)
         except zlib.error:
             return stream_bytes
 
@@ -815,6 +818,8 @@ class ResumeParser:
     def __init__(self, known_phrases: Iterable[str] | None = None) -> None:
         phrases = list(known_phrases) if known_phrases is not None else load_ontology_phrases()
         self._tokenizer = TechnicalTokenizer(phrases)
+        self.last_warnings: list[str] = []
+        self.last_diagnostics: dict[str, Any] = {}
 
     def extract_pdf_text_pure(self, data: bytes) -> str:
         """Pure-Python zlib/ObjStm/ToUnicode PDF text extractor."""
@@ -834,8 +839,10 @@ class ResumeParser:
         ]
         return "\n".join(p.strip() for p in pages if p.strip())
 
-    def _extract_pdf_text(self, data: bytes) -> str:
+    def _extract_pdf_text(self, data: bytes) -> tuple[str, str, list[str]]:
         """3-tier PDF extraction: (a) optional pypdf, (b) pdftotext, (c) pure-Python."""
+        fallbacks: list[str] = []
+
         # Tier (a): optional pypdf
         try:
             pypdf = importlib.import_module("pypdf")
@@ -845,13 +852,14 @@ class ResumeParser:
             chunks = [page.extract_text() or "" for page in reader.pages]
             text = "\n".join(c for c in chunks if c.strip())
             if text.strip():
-                return text
+                return text, "pypdf", fallbacks
+            fallbacks.append("pypdf extracted no text")
         except ImportError:
-            pass
+            fallbacks.append("pypdf not installed")
         except EncryptedPDFError:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            fallbacks.append(f"pypdf failed ({type(exc).__name__})")
 
         # Tier (b): native pdftotext via PATH or /usr/bin/pdftotext (zero temp files)
         pdftotext_bin = shutil.which("pdftotext") or "/usr/bin/pdftotext"
@@ -870,18 +878,32 @@ class ResumeParser:
                 if proc.returncode == 0:
                     decoded = proc.stdout.decode("utf-8", errors="replace")
                     if decoded.strip():
-                        return decoded
+                        return decoded, "pdftotext", fallbacks
+                    fallbacks.append("pdftotext extracted no text")
+                else:
+                    fallbacks.append(f"pdftotext exited with code {proc.returncode}")
             except EncryptedPDFError:
                 raise
-            except (OSError, subprocess.SubprocessError):
-                pass
+            except (OSError, subprocess.SubprocessError) as exc:
+                fallbacks.append(f"pdftotext failed ({type(exc).__name__})")
+        else:
+            fallbacks.append("pdftotext not available")
 
         # Tier (c): built-in pure-Python parser
-        return self.extract_pdf_text_pure(data)
+        try:
+            text = self.extract_pdf_text_pure(data)
+            return text, "pure_python", fallbacks
+        except EncryptedPDFError:
+            raise
+        except Exception as exc:
+            fallbacks.append(f"pure_python failed ({type(exc).__name__})")
+            return "", "pure_python", fallbacks
 
     def parse_file(self, path: Path | str) -> list[SignalEvidence]:
         """Parse a resume file (.pdf, .md, .txt, .tex) up to 15 MB into SignalEvidence."""
         target = Path(path)
+        if target.is_dir():
+            raise ValueError(f"Resume path is a directory, not a file: {target}")
         if not target.is_file():
             raise FileNotFoundError(f"Resume file not found: {target}")
         size = target.stat().st_size
@@ -889,30 +911,71 @@ class ResumeParser:
             raise ValueError(f"Resume file exceeds 15 MB limit ({size} bytes)")
         ext = target.suffix.lower()
         if ext not in SUPPORTED_EXTENSIONS:
-            raise ValueError(f"Unsupported resume format: {ext}")
+            supported = ", ".join(sorted(SUPPORTED_EXTENSIONS))
+            raise ValueError(f"Unsupported resume format: {ext or '(none)'}. Supported: {supported}")
         data = target.read_bytes()
         return self.parse_bytes(data, filename=target.name)
 
     def parse_bytes(self, data: bytes, filename: str = "resume.pdf") -> list[SignalEvidence]:
         """Parse in-memory resume bytes into section-weighted, PII-scrubbed SignalEvidence."""
-        if len(data) > MAX_RESUME_BYTES:
-            raise ValueError(f"Resume exceeds 15 MB limit ({len(data)} bytes)")
+        self.last_warnings = []
+        self.last_diagnostics = {}
 
-        safe_name = Path(filename).name or "resume.pdf"
+        if not isinstance(data, (bytes, bytearray)):
+            raise TypeError("Resume payload must be bytes")
+        data_bytes = bytes(data)
+        if len(data_bytes) > MAX_RESUME_BYTES:
+            raise ValueError(f"Resume exceeds 15 MB limit ({len(data_bytes)} bytes)")
+
+        safe_name = Path(filename or "resume.pdf").name or "resume.pdf"
         ext = Path(safe_name).suffix.lower()
         if ext and ext not in SUPPORTED_EXTENSIONS:
-            raise ValueError(f"Unsupported resume format: {ext}")
+            supported = ", ".join(sorted(SUPPORTED_EXTENSIONS))
+            raise ValueError(f"Unsupported resume format: {ext}. Supported: {supported}")
 
-        is_pdf = ext == ".pdf" or data.lstrip().startswith(b"%PDF-")
+        if not data_bytes:
+            self.last_warnings.append("Resume file is empty; no signals were extracted.")
+            self.last_diagnostics = {
+                "filename": safe_name,
+                "extractor_tier": "none",
+                "extracted_chars": 0,
+                "evidences_count": 0,
+                "fallback_reasons": [],
+            }
+            return []
+
+        is_pdf = ext == ".pdf" or data_bytes.lstrip().startswith(b"%PDF-")
+        fallbacks: list[str] = []
         if is_pdf:
-            raw_text = self._extract_pdf_text(data)
+            raw_text, tier, fallbacks = self._extract_pdf_text(data_bytes)
+            if not raw_text.strip():
+                self.last_warnings.append(
+                    "No extractable text found in PDF (it may be scanned/image-only or corrupted). "
+                    "Try a text-based PDF, .md, .txt, or .tex resume."
+                )
         else:
-            raw_text = data.decode("utf-8", errors="replace")
+            raw_text = data_bytes.decode("utf-8", errors="replace")
             if ext == ".tex":
                 raw_text = _strip_latex(raw_text)
+                tier = "latex"
+            else:
+                tier = "text"
 
         cleaned = scrub_pii(raw_text)
-        return self._extract_sectioned_evidences(cleaned, safe_name)
+        evidences = self._extract_sectioned_evidences(cleaned, safe_name)
+        if raw_text.strip() and not evidences:
+            self.last_warnings.append(
+                "Resume text was extracted, but no recognizable technical tokens were found."
+            )
+
+        self.last_diagnostics = {
+            "filename": safe_name,
+            "extractor_tier": tier,
+            "extracted_chars": len(cleaned),
+            "evidences_count": len(evidences),
+            "fallback_reasons": fallbacks,
+        }
+        return evidences
 
     def _extract_sectioned_evidences(
         self, text: str, safe_name: str

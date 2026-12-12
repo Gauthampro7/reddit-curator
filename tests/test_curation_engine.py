@@ -735,5 +735,223 @@ class TestAuditorAndPresetMixer(unittest.TestCase):
         )
 
 
+class TestEngineEdgeCasesAndHardening(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.ontology = OntologyRepository.load(ONTOLOGY_PATH)
+        cls.generator = AutoPresetGenerator(cls.ontology)
+        cls.auditor = FeedHealthAuditor(cls.ontology)
+        cls.mixer = PresetMixer(cls.ontology, PRESETS_DIR)
+
+    def test_empty_non_ascii_and_stopword_queries_fallback_cleanly(self) -> None:
+        for query in ("", "   ", "日本語 プログラミング 🚀", "the and of for in"):
+            manifest = self.generator.generate([query], tier1_count=12)
+            tier1 = manifest["anchor_subreddits"] + manifest["domain_priming_subreddits"]
+            self.assertEqual(len(tier1), 12)
+            prov = manifest["curation_provenance"]
+            self.assertTrue(prov["warnings"], f"Expected cold-start warning for query={query!r}")
+            health = prov["diet_health"]
+            self.assertGreaterEqual(health["golden_ratio_fidelity_score"], 90.0)
+            self.assertLessEqual(health["max_subreddit_dominance_pct"], 50.0)
+
+    def test_extreme_and_invalid_ratios_and_tier1_counts(self) -> None:
+        from rcurator.engine.optimizer import normalize_target_ratio
+
+        # Zero-sum & negative ratios clamp/fallback cleanly with warnings
+        m_zero = self.generator.generate(["rust"], target_ratio=(0, 0, 0), tier1_count=9)
+        self.assertEqual(
+            m_zero["golden_ratio_distribution"],
+            {
+                "aesthetic_leisure_target_pct": 40.0,
+                "cognitive_curiosity_target_pct": 35.0,
+                "domain_priming_target_pct": 25.0,
+            },
+        )
+        self.assertTrue(
+            any("Zero-sum" in w for w in m_zero["curation_provenance"]["warnings"])
+        )
+
+        m_neg = self.generator.generate(["rust"], target_ratio=(-10, 50, 50), tier1_count=9)
+        self.assertEqual(
+            m_neg["golden_ratio_distribution"]["aesthetic_leisure_target_pct"], 0.0
+        )
+        self.assertTrue(
+            any("Negative" in w for w in m_neg["curation_provenance"]["warnings"])
+        )
+
+        # Single-pillar extreme ratio (100, 0, 0) produces finite bounded metrics
+        m_extreme = self.generator.generate(["rust"], target_ratio=(100, 0, 0), tier1_count=9)
+        health = m_extreme["curation_provenance"]["diet_health"]
+        self.assertTrue(0.0 <= health["golden_ratio_tvd_drift"] <= 1.0)
+        self.assertTrue(0.0 <= health["golden_ratio_fidelity_score"] <= 100.0)
+
+        # NaN / inf / bool / wrong-length ratios rejected
+        for bad_ratio in (
+            (float("nan"), 35, 25),
+            (float("inf"), 35, 25),
+            (True, 35, 25),
+            (40, 60),
+        ):
+            with self.assertRaises(ValueError):
+                normalize_target_ratio(bad_ratio)  # type: ignore[arg-type]
+
+        # Huge tier1_count clamped to ontology size with warning
+        m_huge = self.generator.generate(["rust"], tier1_count=9999)
+        tier1_huge = m_huge["anchor_subreddits"] + m_huge["domain_priming_subreddits"]
+        self.assertEqual(len(tier1_huge), len(self.ontology))
+        self.assertTrue(
+            any("clamped" in w for w in m_huge["curation_provenance"]["warnings"])
+        )
+
+        # Invalid tier1_count types rejected
+        for bad_k in (2, 0, -5, True, "abc"):
+            with self.assertRaises(ValueError):
+                self.generator.generate(["rust"], tier1_count=bad_k)  # type: ignore[arg-type]
+
+    def test_nan_inf_and_malformed_ontology_and_evidences_are_sanitized(self) -> None:
+        import math
+        from rcurator.engine.ontology import SubredditRecord
+
+        rec = SubredditRecord.from_dict(
+            "WeirdSub",
+            {
+                "name": "WeirdSub",
+                "category": "custom_unknown_cat",
+                "estimated_daily_posts": float("inf"),
+                "signal_density": float("nan"),
+                "subscribers": "not_an_int",
+            },
+        )
+        self.assertTrue(math.isfinite(rec.velocity))
+        self.assertEqual(rec.velocity, 20.0)
+        self.assertEqual(rec.signal_density, 0.85)
+        self.assertEqual(rec.subscribers, 0)
+
+        # NaN / inf / negative / string evidence weights do not poison query vector
+        qp = build_query_vector(
+            [
+                {"term": "rust", "weight": float("nan"), "source_type": "query"},
+                {"term": "python", "weight": float("inf"), "source_type": "query"},
+                {"term": "go", "weight": -5.0, "source_type": "query"},
+                {"term": "linux", "weight": "bad", "source_type": "query"},
+                {"term": "ebpf", "weight": 2.0, "source_type": "workspace"},
+            ]
+        )
+        self.assertEqual(list(qp.weights.keys()), ["ebpf"])
+        self.assertTrue(math.isfinite(qp.weights["ebpf"]))
+
+        # Custom ontology with non-canonical category does not crash optimizer local search
+        mini_ont = OntologyRepository(
+            [
+                SubredditRecord(name="SubA", category="aesthetic_leisure", estimated_daily_posts=10),
+                SubredditRecord(name="SubB", category="cognitive_curiosity", estimated_daily_posts=10),
+                SubredditRecord(name="SubC", category="domain_priming", estimated_daily_posts=10),
+                SubredditRecord(name="SubD", category="weird_cat", estimated_daily_posts=10),
+            ]
+        )
+        mini_gen = AutoPresetGenerator(mini_ont)
+        mini_manifest = mini_gen.generate(["SubA"], tier1_count=3)
+        self.assertEqual(
+            len(mini_manifest["anchor_subreddits"] + mini_manifest["domain_priming_subreddits"]),
+            3,
+        )
+
+    def test_analytics_and_validate_manifest_guard_nan_inf_and_null_inputs(self) -> None:
+        import math
+        from rcurator.analytics import _compute_gini
+
+        self.assertEqual(_compute_gini([]), 0.0)
+        self.assertEqual(_compute_gini([10.0]), 0.0)
+        self.assertEqual(_compute_gini([0.0, 0.0, 0.0]), 0.0)
+        g = _compute_gini([float("nan"), float("inf"), -5.0, 10.0, 30.0])
+        self.assertTrue(math.isfinite(g) and 0.0 <= g <= 1.0)
+
+        # validate_manifest rejects NaN, inf, and bool ratio values
+        for bad_val in (float("nan"), float("inf"), "nan", True):
+            res = validate_manifest(
+                {
+                    "golden_ratio_distribution": {
+                        "aesthetic_leisure_target_pct": bad_val,
+                        "cognitive_curiosity_target_pct": 35,
+                        "domain_priming_target_pct": 25,
+                    },
+                    "anchor_subreddits": ["unixporn"],
+                },
+                self.ontology,
+            )
+            self.assertFalse(res["valid"], f"Expected invalid manifest for ratio={bad_val!r}")
+
+        # audit_manifest falls back gracefully on corrupt ratio fields and emits warnings
+        corrupt_manifest = {
+            "golden_ratio_distribution": {
+                "aesthetic_leisure_target_pct": "nan",
+                "cognitive_curiosity_target_pct": None,
+                "domain_priming_target_pct": -10,
+            },
+            "anchor_subreddits": [{"name": "unixporn", "category": "aesthetic_leisure"}],
+            "domain_priming_subreddits": [{"name": "rust", "category": "domain_priming"}],
+        }
+        rep = self.auditor.audit_manifest(corrupt_manifest)
+        self.assertTrue(math.isfinite(rep["composite_health_score"]))
+        self.assertTrue(len(rep["warnings"]) >= 3)
+
+        # audit_live ignores None/empty/non-string items cleanly
+        live_rep = self.auditor.audit_live([None, "", "  ", "r/unixporn", True, {"bad": 1}])  # type: ignore[list-item]
+        self.assertEqual(live_rep["subreddit_count"], 1)
+        self.assertEqual(live_rep["unrecognized_subreddits"], [])
+
+    def test_preset_mixer_edge_cases_and_invariants(self) -> None:
+        # Invalid weights rejected
+        for bad_weights in (
+            {"systems_engineering": float("nan")},
+            {"systems_engineering": float("inf")},
+            {"systems_engineering": -0.5},
+            {"systems_engineering": True},
+            {"systems_engineering": "high"},
+            {"systems_engineering": 0.0, "machine_learning": 0.0},
+            {"": 1.0},
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_weights!r}"):
+                self.mixer.mix(bad_weights)  # type: ignore[arg-type]
+
+        # Duplicate preset keys (with/without .json) are merged with warning; zero-weight ignored with warning
+        mixed = self.mixer.mix(
+            {
+                "systems_engineering": 0.4,
+                "systems_engineering.json": 0.6,
+                "machine_learning": 0.0,
+            },
+            tier1_count=12,
+        )
+        warns = mixed["curation_provenance"]["warnings"]
+        self.assertTrue(any("Duplicate" in w for w in warns))
+        self.assertTrue(any("zero-weight" in w for w in warns))
+        self.assertEqual(
+            len(mixed["anchor_subreddits"] + mixed["domain_priming_subreddits"]), 12
+        )
+
+        # Corrupt preset JSON raises ValueError with clear message
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp)
+            (pdir / "broken.json").write_text("{not valid json", encoding="utf-8")
+            bad_mixer = PresetMixer(self.ontology, pdir)
+            with self.assertRaises(ValueError) as ctx:
+                bad_mixer.mix({"broken": 1.0})
+            self.assertIn("corrupted", str(ctx.exception).lower())
+
+    def test_auto_preset_generator_concurrent_cache_safety(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        gen = AutoPresetGenerator(self.ontology)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [
+                pool.submit(gen.generate, ["rust ebpf kernel"], tier1_count=12)
+                for _ in range(4)
+            ]
+            results = [f.result() for f in futs]
+        for r in results[1:]:
+            self.assertEqual(r, results[0])
+
+
 if __name__ == "__main__":
     unittest.main()

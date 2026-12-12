@@ -18,6 +18,7 @@ import asyncio
 import importlib.util
 import json
 import logging
+import math
 import os
 import platform
 import shutil
@@ -154,8 +155,10 @@ def parse_ratio(raw: str) -> tuple[int, int, int]:
         vals = [float(p) for p in parts]
     except ValueError as exc:
         raise ValueError(f"Invalid numeric values in --ratio {raw!r}.") from exc
-    if any(v < 0 for v in vals) or sum(vals) <= 0:
-        raise ValueError(f"--ratio values must be non-negative with positive sum: {raw!r}")
+    if any(not math.isfinite(v) or v < 0 for v in vals) or sum(vals) <= 0:
+        raise ValueError(
+            f"--ratio values must be finite non-negative numbers with positive sum: {raw!r}"
+        )
     total = sum(vals)
     a = round(vals[0] * 100.0 / total)
     c = round(vals[1] * 100.0 / total)
@@ -188,8 +191,8 @@ def parse_mix_spec(raw: str) -> dict[str, float]:
             w = float(raw_w.strip())
         except ValueError as exc:
             raise ValueError(f"Invalid numeric weight in --mix entry {part!r}.") from exc
-        if w <= 0:
-            raise ValueError(f"Weight for preset {clean_name!r} must be > 0.")
+        if not math.isfinite(w) or w <= 0:
+            raise ValueError(f"Weight for preset {clean_name!r} must be a finite number > 0.")
         weights[clean_name] = weights.get(clean_name, 0.0) + w
     if not weights:
         raise ValueError("--mix must specify at least one preset with positive weight.")
@@ -276,6 +279,8 @@ def list_presets_metadata(presets_dir: Path = PRESETS_DIR) -> list[dict[str, Any
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
+        if not isinstance(data, dict):
+            continue
         items.append(
             {
                 "id": path.stem,
@@ -297,6 +302,23 @@ class RedditSession:
     access_token: str
     target_id: str
     ws_url: str
+
+
+def _load_json_object(path: Path, label: str = "Manifest") -> dict[str, Any]:
+    """Read and parse a UTF-8 JSON object from disk with clear, actionable errors."""
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{label} file is not valid UTF-8 ({path}): {exc}") from exc
+    except OSError as exc:
+        raise OSError(f"Failed to read {label.lower()} file ({path}): {exc}") from exc
+    try:
+        data = json.loads(raw_text)
+    except ValueError as exc:
+        raise ValueError(f"{label} file contains invalid JSON ({path}): {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{label} root must be a JSON object ({path}).")
+    return data
 
 
 class RedditCurator:
@@ -339,8 +361,7 @@ class RedditCurator:
     def _load_manifest(self) -> Dict[str, Any]:
         """Load, parse, and normalize the curation manifest JSON."""
         assert self.manifest_path is not None
-        with open(self.manifest_path, "r", encoding="utf-8") as f:
-            raw = json.load(f)
+        raw = _load_json_object(self.manifest_path, label="Manifest")
         logger.info("Loaded curation manifest from: %s", self.manifest_path)
         return normalize_manifest(raw, self.ontology)
 
@@ -618,7 +639,21 @@ class RedditCurator:
         }
 
 
-def _build_parser() -> argparse.ArgumentParser:
+class _CuratorArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that emits clean JSON errors on stdout when --agent is active."""
+
+    def __init__(self, *args: Any, agent_mode: bool = False, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._agent_mode = agent_mode
+
+    def error(self, message: str) -> None:
+        if self._agent_mode:
+            _emit_json({"error": message, "success": False})
+            self.exit(2)
+        super().error(message)
+
+
+def _build_parser(*, agent_mode: bool = False) -> argparse.ArgumentParser:
     """Construct the grouped CLI argument parser."""
     epilog = (
         "Quickstart Examples:\n"
@@ -630,10 +665,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "  python3 reddit_curator.py wizard\n"
         "  python3 reddit_curator.py studio\n"
     )
-    parser = argparse.ArgumentParser(
+    parser = _CuratorArgumentParser(
         description="Reddit Passive Cognitive Curator v2.0 via Chrome DevTools Protocol.",
         epilog=epilog,
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        agent_mode=agent_mode,
     )
     parser.add_argument(
         "command",
@@ -848,7 +884,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse frozen v2.0 CLI subcommands and flags (#9 §4)."""
-    return _build_parser().parse_args(argv)
+    raw_list = list(sys.argv[1:] if argv is None else argv)
+    agent_mode = "--agent" in raw_list
+    return _build_parser(agent_mode=agent_mode).parse_args(raw_list)
 
 
 def _format_quickstart_and_help() -> str:
@@ -1039,6 +1077,10 @@ def run_doctor(cdp_port: int = DEFAULT_CDP_PORT) -> dict[str, Any]:
                 hints.append(
                     "Reddit tab found, but oauth.reddit.com could not be reached to validate session."
                 )
+            elif auth_status == "cdp_probe_failed":
+                hints.append(
+                    "Reddit tab found, but CDP probe failed. Refresh the Reddit tab or relaunch with --launch-browser."
+                )
 
     pdftotext_path = shutil.which("pdftotext")
     pypdf_available = importlib.util.find_spec("pypdf") is not None
@@ -1062,8 +1104,24 @@ def run_doctor(cdp_port: int = DEFAULT_CDP_PORT) -> dict[str, Any]:
         while not parent.exists() and parent != parent.parent:
             parent = parent.parent
         snaps_writable = os.access(parent, os.W_OK | os.X_OK)
+    if not snaps_writable:
+        hints.append(
+            f"Snapshots directory {snaps_dir} is not writable; check directory permissions."
+        )
+
+    core_ok = bool(py_ok and ws_ver != "missing" and ontology_loaded and presets_loaded)
+    live_sync_ready = bool(cdp_reachable and reddit_authenticated)
+    if core_ok and live_sync_ready:
+        overall_status = "ready"
+    elif core_ok:
+        overall_status = "offline_ready"
+    else:
+        overall_status = "error"
 
     return {
+        "status": overall_status,
+        "core_ok": core_ok,
+        "live_sync_ready": live_sync_ready,
         "python": {"version": py_ver, "ok": py_ok},
         "dependencies": {"requests": req_ver, "websockets": ws_ver},
         "ontology": {
@@ -1129,12 +1187,25 @@ def format_doctor_report(report: dict[str, Any]) -> str:
         if auth.get("authenticated")
         else str(auth.get("status") or "unauthenticated")
     )
+    status_code = str(report.get("status") or ("ready" if report.get("live_sync_ready") else "offline_ready"))
+    status_labels = {
+        "ready": "READY (live CDP + offline curation)",
+        "offline_ready": "OFFLINE READY (CDP not connected)",
+        "error": "ERROR (core prerequisites missing)",
+    }
+    status_display = status_labels.get(status_code, status_code.upper())
+    ont_detail = (
+        f"OK ({ont.get('count', 0)} subreddits)"
+        if ont.get("loaded")
+        else f"FAIL ({ont.get('error') or 'unavailable'})"
+    )
     lines = [
         f"reddit-curator v{__version__} Doctor Diagnostics",
         "=" * 64,
+        f"  Overall Status     : {status_display}",
         f"  Python             : {py.get('version')} ({'OK' if py.get('ok') else 'OUTDATED'})",
         f"  Dependencies       : requests={deps.get('requests')}, websockets={deps.get('websockets')}",
-        f"  Ontology           : {'OK' if ont.get('loaded') else 'FAIL'} ({ont.get('count', 0)} subreddits)",
+        f"  Ontology           : {ont_detail}",
         f"  Presets            : {'OK' if pre.get('loaded') else 'MISSING'} ({pre.get('count', 0)} presets)",
         f"  Browsers           : {browser_str}",
         f"  CDP (127.0.0.1:{cdp.get('port')}) : {cdp_state} (reddit_tab={cdp.get('reddit_tab_open')})",
@@ -1163,8 +1234,8 @@ def _compare_presets(
     id_a, id_b = parts
     path_a = resolve_manifest_path(preset_arg=id_a)
     path_b = resolve_manifest_path(preset_arg=id_b)
-    norm_a = normalize_manifest(json.loads(path_a.read_text(encoding="utf-8")), ontology)
-    norm_b = normalize_manifest(json.loads(path_b.read_text(encoding="utf-8")), ontology)
+    norm_a = normalize_manifest(_load_json_object(path_a, label=f"Preset '{id_a}'"), ontology)
+    norm_b = normalize_manifest(_load_json_object(path_b, label=f"Preset '{id_b}'"), ontology)
 
     auditor = FeedHealthAuditor(ontology)
     audit_a = auditor.audit_manifest(norm_a)
@@ -1326,11 +1397,21 @@ def _generate_or_mix_manifest(
 
     evidences: list[SignalEvidence] = []
     if args.from_workspace:
-        evidences.extend(WorkspaceScanner().scan(args.from_workspace))
+        ws_path = Path(args.from_workspace).expanduser()
+        if not ws_path.is_dir():
+            raise FileNotFoundError(
+                f"Workspace directory not found: {ws_path}"
+            )
+        evidences.extend(WorkspaceScanner().scan(ws_path))
     if args.from_github:
         evidences.extend(GitHubMiner(token=args.github_token).mine(args.from_github))
     if args.from_resume:
-        evidences.extend(ResumeParser().parse_file(args.from_resume))
+        res_path = Path(args.from_resume).expanduser()
+        if not res_path.is_file():
+            raise FileNotFoundError(
+                f"Resume file not found: {res_path}"
+            )
+        evidences.extend(ResumeParser().parse_file(res_path))
     if args.query:
         tokenizer = TechnicalTokenizer(known_phrases=ontology.known_phrases)
         for tok, w in tokenizer.tokenize(args.query):
@@ -1401,18 +1482,22 @@ def _generate_or_mix_manifest(
         )
 
     if args.output is not None:
-        out_path = Path(args.output).expanduser()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        logger.info("Wrote manifest to: %s", out_path)
+        _write_manifest_file(args.output, manifest)
 
     return manifest
 
 
 def _write_manifest_file(path: Path, manifest: dict[str, Any]) -> Path:
     out_path = Path(path).expanduser()
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    if out_path.exists() and out_path.is_dir():
+        raise ValueError(
+            f"Output path is a directory, expected a file path: {out_path}"
+        )
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        raise OSError(f"Failed to write manifest to {out_path}: {exc}") from exc
     logger.info("Wrote manifest to: %s", out_path)
     return out_path
 
@@ -1421,11 +1506,30 @@ def _dispatch(args: argparse.Namespace) -> int:
     """Dispatch CLI request according to offline-first v2.0 routing."""
     validate_cdp_port(args.port)
     validate_studio_port(args.studio_port)
+    parse_ratio(args.ratio)
+    validate_tier1_count(args.tier1_count)
 
     if args.preset and args.manifest:
         raise ValueError("Conflicting flags: cannot specify both --preset and --manifest.")
     if args.mix and (args.preset or args.manifest):
         raise ValueError("Conflicting flags: cannot combine --mix with --preset or --manifest.")
+    has_signal_sources = any(
+        [
+            args.from_workspace,
+            args.from_github,
+            args.from_resume,
+            bool(args.query) and not args.list_presets,
+        ]
+    )
+    if (args.preset or args.manifest) and has_signal_sources:
+        raise ValueError(
+            "Conflicting flags: cannot combine --preset/--manifest with signal generation flags "
+            "(--from-workspace, --from-github, --from-resume, --query)."
+        )
+    if args.validate and (args.mix or args.from_workspace or args.from_github or args.from_resume):
+        raise ValueError(
+            "Conflicting flags: --validate operates on --manifest or --preset, not --mix or signal miners."
+        )
 
     if args.command == "doctor":
         report = run_doctor(cdp_port=args.port)
@@ -1433,7 +1537,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             _emit_json(report)
         else:
             print(format_doctor_report(report))
-        return 0
+        return 0 if report.get("core_ok", False) else 1
 
     if args.command in ("studio", "ui") or args.studio:
         run_studio(
@@ -1503,7 +1607,7 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if args.preset_info:
         mpath = resolve_manifest_path(preset_arg=args.preset_info)
-        raw = json.loads(mpath.read_text(encoding="utf-8"))
+        raw = _load_json_object(mpath, label=f"Preset '{args.preset_info}'")
         norm = normalize_manifest(raw, ontology)
         audit = FeedHealthAuditor(ontology).audit_manifest(norm)
         if args.agent:
@@ -1598,16 +1702,19 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
 
     if args.rollback:
+        snap_mgr = SnapshotManager(snapshots_dir)
+        # Validate snapshot existence & integrity before attempting Chrome CDP connection.
+        snap_mgr.load_snapshot(args.rollback)
         session = acquire_reddit_session(args.port)
         api = RedditAPIClient(session.access_token, session.username)
-        res = SnapshotManager(snapshots_dir).rollback(
+        res = snap_mgr.rollback(
             args.rollback, api, dry_run=bool(args.dry_run)
         )
         if args.agent:
             _emit_json(res)
         else:
             print(format_rollback_summary(res))
-        return 0
+        return 0 if res.get("success", False) else 1
 
     if args.audit_live:
         ratio = parse_ratio(args.ratio)
@@ -1655,7 +1762,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     exported_manifest: Optional[dict[str, Any]] = None
     if not has_generation and args.output is not None:
         mpath = resolve_manifest_path(args.manifest, args.preset)
-        raw = json.loads(mpath.read_text(encoding="utf-8"))
+        raw = _load_json_object(mpath, label="Manifest")
         exported_manifest = normalize_manifest(raw, ontology)
         out_written = _write_manifest_file(args.output, exported_manifest)
         if not needs_live_or_dry:
@@ -1686,7 +1793,7 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if args.audit and not has_generation and not needs_live_or_dry:
         mpath = resolve_manifest_path(args.manifest, args.preset)
-        raw = json.loads(mpath.read_text(encoding="utf-8"))
+        raw = _load_json_object(mpath, label="Manifest")
         norm = normalize_manifest(raw, ontology)
         report = FeedHealthAuditor(ontology).audit_manifest(norm)
         if args.agent:
@@ -1795,6 +1902,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         exit_code = _dispatch(args)
         if exit_code:
             sys.exit(exit_code)
+    except KeyboardInterrupt:
+        if args.agent:
+            _emit_json({"error": "Operation cancelled by user.", "success": False})
+        else:
+            print("\nInterrupted by user.", file=sys.stderr)
+        sys.exit(130)
     except Exception as exc:
         if args.agent:
             _emit_json({"error": str(exc), "success": False})

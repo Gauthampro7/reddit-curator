@@ -24,12 +24,23 @@ def _compute_gini(values: Sequence[float]) -> float:
     n = len(values)
     if n <= 1:
         return 0.0
-    sorted_vals = sorted(max(0.0, float(v)) for v in values)
+    clean_vals: list[float] = []
+    for raw in values:
+        try:
+            v = float(raw)
+        except (TypeError, ValueError):
+            v = 0.0
+        if not math.isfinite(v) or v < 0.0:
+            v = 0.0
+        clean_vals.append(v)
+    sorted_vals = sorted(clean_vals)
     total = sum(sorted_vals)
-    if total <= 0.0:
+    if total <= 0.0 or not math.isfinite(total):
         return 0.0
     weighted_sum = sum((2 * (i + 1) - n - 1) * v for i, v in enumerate(sorted_vals))
     gini = weighted_sum / (n * total)
+    if not math.isfinite(gini):
+        return 0.0
     return max(0.0, min(1.0, gini))
 
 
@@ -43,10 +54,33 @@ class FeedHealthAuditor:
         """Audit a v1/v2 or legacy curation manifest."""
         norm = normalize_manifest(manifest, self.ontology)
         ratio_dict = norm.get("golden_ratio_distribution", {})
+        warnings: list[str] = []
+
+        def _parse_ratio_val(key: str, default: float) -> float:
+            raw = ratio_dict.get(key, default)
+            if raw is None or isinstance(raw, bool):
+                warnings.append(
+                    f"Invalid golden_ratio_distribution.{key} ({raw!r}); using default {default:g}."
+                )
+                return default
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                warnings.append(
+                    f"Non-numeric golden_ratio_distribution.{key} ({raw!r}); using default {default:g}."
+                )
+                return default
+            if not math.isfinite(val) or val < 0.0:
+                warnings.append(
+                    f"Out-of-range golden_ratio_distribution.{key} ({raw!r}); using default {default:g}."
+                )
+                return default
+            return val
+
         target_ratio = (
-            float(ratio_dict.get("aesthetic_leisure_target_pct", 40)),
-            float(ratio_dict.get("cognitive_curiosity_target_pct", 35)),
-            float(ratio_dict.get("domain_priming_target_pct", 25)),
+            _parse_ratio_val("aesthetic_leisure_target_pct", 40.0),
+            _parse_ratio_val("cognitive_curiosity_target_pct", 35.0),
+            _parse_ratio_val("domain_priming_target_pct", 25.0),
         )
 
         entries: list[tuple[str, str | None]] = []
@@ -60,7 +94,9 @@ class FeedHealthAuditor:
                 seen.add(name.lower())
                 entries.append((name, cat))
 
-        return self._evaluate_entries(entries, target_ratio=target_ratio)
+        return self._evaluate_entries(
+            entries, target_ratio=target_ratio, extra_warnings=warnings
+        )
 
     def audit_live(
         self,
@@ -70,7 +106,9 @@ class FeedHealthAuditor:
         """Audit a live list of subscribed subreddit names."""
         entries: list[tuple[str, str | None]] = []
         seen: set[str] = set()
-        for raw in subscribed_names:
+        for raw in subscribed_names or ():
+            if raw is None or isinstance(raw, (bool, dict, list)):
+                continue
             name = _strip_r_prefix(str(raw))
             if name and name.lower() not in seen:
                 seen.add(name.lower())
@@ -81,8 +119,16 @@ class FeedHealthAuditor:
         self,
         entries: Sequence[tuple[str, str | None]],
         target_ratio: tuple[float, float, float] | list[float],
+        extra_warnings: Sequence[str] = (),
     ) -> dict[str, Any]:
-        tau = normalize_target_ratio(target_ratio)
+        warnings = list(extra_warnings)
+        try:
+            tau = normalize_target_ratio(target_ratio)
+        except ValueError as exc:
+            warnings.append(
+                f"Invalid target_ratio ({exc}); fell back to default Golden Ratio (40/35/25)."
+            )
+            tau = normalize_target_ratio((40, 35, 25))
         target_pct = {c: round(tau[c] * 100.0, 2) for c in CATEGORIES}
 
         if not entries:
@@ -101,6 +147,7 @@ class FeedHealthAuditor:
                 "mean_signal_density": 0.0,
                 "composite_health_score": 0.0,
                 "unrecognized_subreddits": [],
+                "warnings": warnings,
                 "recommendations": [
                     "Feed is empty. Generate or apply a preset manifest to populate Tier 1 subscriptions."
                 ],
@@ -255,6 +302,7 @@ class FeedHealthAuditor:
             "mean_signal_density": round(mean_signal, 4),
             "composite_health_score": round(composite, 2),
             "unrecognized_subreddits": unrecognized,
+            "warnings": warnings,
             "recommendations": recommendations,
             "per_subreddit_shares": per_subreddit_shares,
         }

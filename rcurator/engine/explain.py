@@ -25,6 +25,7 @@ def build_manifest_with_provenance(
     top_terms_override: list[dict[str, Any]] | None = None,
     custom_source_breakdown: dict[str, dict[str, float]] | None = None,
     custom_routing_notes: dict[str, str] | None = None,
+    warnings: list[str] | None = None,
 ) -> dict[str, Any]:
     """Assemble v1/v2 compatible manifest with complete curation_provenance (#9 §5)."""
     tier1_subs = opt.tier1_subreddits
@@ -178,6 +179,7 @@ def build_manifest_with_provenance(
         "achieved_velocity_distribution_pct": achieved_pct,
         "diet_health": diet_health,
         "explanations": explanations,
+        "warnings": list(warnings) if warnings else [],
     }
     return manifest
 

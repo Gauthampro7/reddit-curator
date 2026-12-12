@@ -2,22 +2,120 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
 import logging
+import math
 import random
 import re
 import time
-from typing import Any
+from typing import Any, Mapping
 
 import requests
 from requests.adapters import HTTPAdapter
 
 _BASE_URL = "https://oauth.reddit.com"
 _FEED_NAME_RE = re.compile(r"^[a-z0-9_]{1,50}$")
+_MULTI_PATH_RE = re.compile(r"^/user/[A-Za-z0-9_-]{1,64}/m/[A-Za-z0-9_]{1,50}/?$")
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_SKIP_POST_FALLBACK_STATUSES = frozenset({200, 201, 400, 401, 403, 429, 500, 502, 503, 504})
+_VALID_VISIBILITIES = frozenset({"private", "public", "hidden"})
 _MAX_CUSTOM_FEED_SUBS = 100
 
 logger = logging.getLogger(__name__)
+
+
+class RedditAPIError(RuntimeError):
+    """Structured error raised when a Reddit OAuth API call fails unrecoverably."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        endpoint: str | None = None,
+        code: str | None = None,
+        hint: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.endpoint = endpoint
+        self.code = code
+        self.hint = hint
+
+
+def _get_header(headers: Mapping[str, Any] | None, name: str) -> str | None:
+    """Case-insensitive header lookup supporting both CaseInsensitiveDict and plain dict mocks."""
+    if not headers:
+        return None
+    direct = headers.get(name)
+    if direct is not None:
+        return str(direct)
+    target = name.lower()
+    for key, value in headers.items():
+        if str(key).lower() == target and value is not None:
+            return str(value)
+    return None
+
+
+def _clean_subreddit_name(raw: Any) -> str:
+    """Normalize subreddit input by stripping whitespace and optional leading r/ or /r/."""
+    if raw is None:
+        return ""
+    if isinstance(raw, dict):
+        raw = raw.get("name") or raw.get("display_name") or ""
+    text = str(raw).strip()
+    if not text:
+        return ""
+    return re.sub(r"^/?r/", "", text, flags=re.IGNORECASE).strip("/ ")
+
+
+def _parse_retry_after(raw_value: str) -> float | None:
+    """Parse RFC 7231 Retry-After header (numeric seconds or HTTP-date)."""
+    text = raw_value.strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+        if math.isfinite(seconds) and seconds >= 0:
+            return min(seconds, 60.0)
+        return None
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    delta = (dt - datetime.now(timezone.utc)).total_seconds()
+    return min(max(0.0, delta), 60.0)
+
+
+def _extract_error_detail(resp: requests.Response) -> str:
+    """Extract a concise, human-readable error message from a Reddit HTTP response."""
+    try:
+        body = resp.json() if getattr(resp, "text", "") else None
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        json_block = body.get("json")
+        if isinstance(json_block, dict):
+            errors = json_block.get("errors")
+            if isinstance(errors, list) and errors:
+                return str(errors)[:300]
+        parts = [
+            str(body[k]).strip()
+            for k in ("explanation", "message", "reason", "error")
+            if body.get(k) not in (None, "")
+        ]
+        if parts:
+            return " — ".join(dict.fromkeys(parts))[:300]
+    raw_text = str(getattr(resp, "text", "") or "").strip()
+    return raw_text[:300] if raw_text else f"HTTP {resp.status_code}"
 
 
 def validate_feed_name(feed_name: str) -> str:
@@ -32,15 +130,15 @@ def validate_feed_name(feed_name: str) -> str:
 def _partition_feed_subreddits(
     feed_name: str,
     display_name: str,
-    subreddits: list[str],
+    subreddits: list[Any],
 ) -> list[tuple[str, str, list[str]]]:
     """Split a custom feed exceeding 100 subreddits into valid <=100-item chunks."""
     validate_feed_name(feed_name)
 
     deduped: list[str] = []
     seen: set[str] = set()
-    for sub in subreddits:
-        clean = str(sub).strip()
+    for sub in subreddits or []:
+        clean = _clean_subreddit_name(sub)
         if not clean:
             continue
         low = clean.lower()
@@ -68,14 +166,19 @@ def _partition_feed_subreddits(
 
 
 def _normalize_subreddit_record(data: dict[str, Any]) -> dict[str, Any]:
-    name = str(data.get("display_name") or data.get("name") or "")
+    name = _clean_subreddit_name(data.get("display_name") or data.get("name") or "")
     fullname = str(data.get("name") or "")
     if not fullname.startswith("t5_") and data.get("id"):
         fullname = f"t5_{data['id']}"
+    raw_subs = data.get("subscribers")
+    try:
+        subscribers = int(raw_subs) if raw_subs is not None and not isinstance(raw_subs, bool) else 0
+    except (TypeError, ValueError):
+        subscribers = 0
     return {
         "name": name,
         "fullname": fullname,
-        "subscribers": int(data.get("subscribers") or 0),
+        "subscribers": max(0, subscribers),
         "over18": bool(data.get("over18", False)),
         "public_description": str(data.get("public_description") or ""),
         "url": str(data.get("url") or f"/r/{name}/"),
@@ -94,13 +197,22 @@ class RedditAPIClient:
         timeout: float = 15.0,
         session: requests.Session | None = None,
     ) -> None:
-        if not access_token:
-            raise ValueError("access_token must be non-empty.")
-        if not username:
-            raise ValueError("username must be non-empty.")
+        if not isinstance(access_token, str) or not access_token.strip():
+            raise ValueError("access_token must be a non-empty string.")
+        if not isinstance(username, str) or not username.strip():
+            raise ValueError("username must be a non-empty string.")
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int):
+            raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}.")
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError(f"timeout must be a positive finite number, got {timeout!r}.")
 
-        self.access_token = access_token
-        self.username = username
+        self.access_token = access_token.strip()
+        self.username = username.strip()
         self.max_retries = max(0, int(max_retries))
         self.timeout = float(timeout)
 
@@ -121,31 +233,32 @@ class RedditAPIClient:
 
     def _compute_retry_delay(self, attempt: int, response: requests.Response | None = None) -> float:
         if response is not None:
-            retry_after = response.headers.get("Retry-After") or response.headers.get("retry-after")
+            retry_after = _get_header(response.headers, "Retry-After")
             if retry_after is not None:
-                try:
-                    parsed = float(retry_after)
-                    if parsed >= 0:
-                        return min(parsed, 60.0)
-                except ValueError:
-                    pass
+                parsed = _parse_retry_after(retry_after)
+                if parsed is not None:
+                    return parsed
         base = min(30.0, 1.0 * (2**attempt))
         return base * random.uniform(0.5, 1.0)
 
     def _apply_proactive_ratelimit(self, response: requests.Response) -> None:
-        remaining_raw = response.headers.get("x-ratelimit-remaining")
+        remaining_raw = _get_header(response.headers, "x-ratelimit-remaining")
         if remaining_raw is None:
             return
         try:
             remaining = float(remaining_raw)
         except (TypeError, ValueError):
             return
+        if not math.isfinite(remaining):
+            return
         if remaining < 2.0:
-            reset_raw = response.headers.get("x-ratelimit-reset")
+            reset_raw = _get_header(response.headers, "x-ratelimit-reset")
             sleep_for = 1.0
             if reset_raw is not None:
                 try:
-                    sleep_for = max(0.1, min(float(reset_raw), 60.0))
+                    parsed_reset = float(reset_raw)
+                    if math.isfinite(parsed_reset):
+                        sleep_for = max(0.1, min(parsed_reset, 60.0))
                 except (TypeError, ValueError):
                     sleep_for = 1.0
             logger.info(
@@ -195,31 +308,104 @@ class RedditAPIClient:
             raise last_exc
         raise RuntimeError("Unreachable retry loop exit")
 
+    def _parse_json_response(self, resp: requests.Response, endpoint: str) -> Any:
+        """Validate HTTP status and parse JSON, raising structured RedditAPIError on failure."""
+        status = int(resp.status_code)
+        if status == 401:
+            hint = "Reload https://www.reddit.com in your debugging browser and ensure you are signed in."
+            raise RedditAPIError(
+                f"Reddit OAuth session expired or unauthorized (HTTP 401) calling {endpoint}. {hint}",
+                status_code=401,
+                endpoint=endpoint,
+                code="reddit_unauthorized",
+                hint=hint,
+            )
+        if status == 403:
+            hint = "Verify your Reddit session is active and your account is not restricted."
+            raise RedditAPIError(
+                f"Reddit API rejected access (HTTP 403) calling {endpoint}: {_extract_error_detail(resp)}",
+                status_code=403,
+                endpoint=endpoint,
+                code="reddit_forbidden",
+                hint=hint,
+            )
+        if status == 429:
+            hint = "Reddit rate limit reached. Wait 60 seconds and retry."
+            raise RedditAPIError(
+                f"Reddit API rate limit exceeded (HTTP 429) on {endpoint} after retries. {hint}",
+                status_code=429,
+                endpoint=endpoint,
+                code="reddit_rate_limited",
+                hint=hint,
+            )
+        if status >= 500:
+            hint = "Reddit servers are temporarily unavailable; retry in a moment."
+            raise RedditAPIError(
+                f"Reddit API server error (HTTP {status}) on {endpoint}: {_extract_error_detail(resp)}",
+                status_code=status,
+                endpoint=endpoint,
+                code="reddit_server_error",
+                hint=hint,
+            )
+        if status >= 400:
+            raise RedditAPIError(
+                f"Reddit API request to {endpoint} failed (HTTP {status}): {_extract_error_detail(resp)}",
+                status_code=status,
+                endpoint=endpoint,
+                code="reddit_http_error",
+            )
+        try:
+            return resp.json()
+        except ValueError as exc:
+            hint = "Reddit returned a non-JSON response (possible CDN or maintenance page); retry shortly."
+            raise RedditAPIError(
+                f"Reddit API returned invalid JSON for {endpoint} (HTTP {status}): {exc}",
+                status_code=status,
+                endpoint=endpoint,
+                code="reddit_invalid_json",
+                hint=hint,
+            ) from exc
+
     def fetch_all_subscriptions(self, max_pages: int = 50) -> dict[str, dict[str, Any]]:
         """Paginate all user subreddit subscriptions with cycle protection."""
+        if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages <= 0:
+            raise ValueError(f"max_pages must be a positive integer, got {max_pages!r}.")
+
         subscriptions: dict[str, dict[str, Any]] = {}
         seen_cursors: set[str] = set()
         after: str | None = None
 
-        for _ in range(max_pages):
+        for page_idx in range(max_pages):
             params: dict[str, Any] = {"limit": 100}
             if after is not None:
                 params["after"] = after
 
-            resp = self._request("GET", "/subreddits/mine/subscriber", params=params)
-            resp.raise_for_status()
-            payload = resp.json()
-            listing = payload.get("data", {}) if isinstance(payload, dict) else {}
+            try:
+                resp = self._request("GET", "/subreddits/mine/subscriber", params=params)
+            except requests.RequestException as exc:
+                hint = "Check your internet connection and verify https://oauth.reddit.com is reachable."
+                raise RedditAPIError(
+                    f"Network error fetching Reddit subscriptions (page {page_idx + 1}): {exc}",
+                    endpoint="/subreddits/mine/subscriber",
+                    code="reddit_network_error",
+                    hint=hint,
+                ) from exc
+            payload = self._parse_json_response(resp, "/subreddits/mine/subscriber")
+            listing = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(listing, dict):
+                break
 
-            for child in listing.get("children", []):
-                if not isinstance(child, dict):
-                    continue
-                sub_data = child.get("data", {})
-                if not isinstance(sub_data, dict):
-                    continue
-                record = _normalize_subreddit_record(sub_data)
-                if record["name"]:
-                    subscriptions[record["name"].lower()] = record
+            children = listing.get("children")
+            if isinstance(children, list):
+                for child in children:
+                    if not isinstance(child, dict):
+                        continue
+                    sub_data = child.get("data")
+                    if not isinstance(sub_data, dict):
+                        continue
+                    record = _normalize_subreddit_record(sub_data)
+                    if record["name"]:
+                        subscriptions[record["name"].lower()] = record
 
             next_after = listing.get("after")
             if not next_after:
@@ -227,6 +413,14 @@ class RedditAPIClient:
             cursor = str(next_after)
             if cursor in seen_cursors:
                 # Cycle guard against repeated pagination cursors.
+                logger.warning("Stopped subscription pagination due to repeated cursor %r.", cursor)
+                break
+            if page_idx + 1 >= max_pages:
+                logger.warning(
+                    "Subscription pagination reached max_pages=%d with more pages remaining (%d loaded).",
+                    max_pages,
+                    len(subscriptions),
+                )
                 break
             seen_cursors.add(cursor)
             after = cursor
@@ -235,9 +429,17 @@ class RedditAPIClient:
 
     def fetch_custom_feeds(self) -> list[dict[str, Any]]:
         """Fetch all user custom feeds (multis) via /api/multi/mine."""
-        resp = self._request("GET", "/api/multi/mine")
-        resp.raise_for_status()
-        payload = resp.json()
+        try:
+            resp = self._request("GET", "/api/multi/mine")
+        except requests.RequestException as exc:
+            hint = "Check your internet connection and verify https://oauth.reddit.com is reachable."
+            raise RedditAPIError(
+                f"Network error fetching custom feeds: {exc}",
+                endpoint="/api/multi/mine",
+                code="reddit_network_error",
+                hint=hint,
+            ) from exc
+        payload = self._parse_json_response(resp, "/api/multi/mine")
         if not isinstance(payload, list):
             return []
 
@@ -245,17 +447,16 @@ class RedditAPIClient:
         for item in payload:
             if not isinstance(item, dict):
                 continue
-            data = item.get("data", item)
+            data = item.get("data") if isinstance(item.get("data"), dict) else item
             if not isinstance(data, dict):
                 continue
-            raw_subs = data.get("subreddits", [])
+            raw_subs = data.get("subreddits")
             sub_names: list[str] = []
             if isinstance(raw_subs, list):
                 for entry in raw_subs:
-                    if isinstance(entry, dict) and entry.get("name"):
-                        sub_names.append(str(entry["name"]))
-                    elif isinstance(entry, str) and entry:
-                        sub_names.append(entry)
+                    cleaned = _clean_subreddit_name(entry)
+                    if cleaned:
+                        sub_names.append(cleaned)
 
             feeds.append(
                 {
@@ -278,18 +479,22 @@ class RedditAPIClient:
                 data={"action": action, "sr_name": sr_name, "api_type": "json"},
             )
         except requests.RequestException as exc:
-            return False, None, str(exc)
+            return False, None, f"Network error during {action} for r/{sr_name}: {exc}"
 
         if resp.status_code not in (200, 201, 204):
-            return False, resp.status_code, resp.text[:300]
+            return False, resp.status_code, _extract_error_detail(resp)
 
         try:
-            body = resp.json() if resp.text else {}
+            body = resp.json() if getattr(resp, "text", "") else {}
         except ValueError:
             body = {}
-        errors = body.get("json", {}).get("errors", []) if isinstance(body, dict) else []
-        if errors:
-            return False, resp.status_code, str(errors)
+        if isinstance(body, dict):
+            json_block = body.get("json")
+            errors = json_block.get("errors", []) if isinstance(json_block, dict) else []
+            if isinstance(errors, list) and errors:
+                return False, resp.status_code, str(errors)
+            if body.get("error"):
+                return False, resp.status_code, _extract_error_detail(resp)
         return True, resp.status_code, ""
 
     def sync_subscriptions(
@@ -303,15 +508,19 @@ class RedditAPIClient:
         live = self.fetch_all_subscriptions()
 
         desired_map: dict[str, str] = {}
-        for sub in desired:
-            clean = str(sub).strip()
+        for sub in desired or []:
+            clean = _clean_subreddit_name(sub)
             if clean and clean.lower() not in desired_map:
                 desired_map[clean.lower()] = clean
 
         already_subscribed = [live[k]["name"] for k in desired_map if k in live]
         to_subscribe = [v for k, v in desired_map.items() if k not in live]
 
-        keep_lower = {str(x).strip().lower() for x in (keep or set()) if str(x).strip()}
+        keep_lower = {
+            cleaned.lower()
+            for x in (keep or set())
+            if (cleaned := _clean_subreddit_name(x))
+        }
         to_unsubscribe: list[str] = []
         kept_unmanaged: list[str] = []
         for low, record in live.items():
@@ -340,14 +549,18 @@ class RedditAPIClient:
             if ok:
                 subscribed.append(sub)
             else:
-                failed.append({"name": sub, "status_code": status_code, "error": err})
+                failed.append(
+                    {"name": sub, "action": "sub", "status_code": status_code, "error": err}
+                )
 
         for sub in to_unsubscribe:
             ok, status_code, err = self._mutate_subscription("unsub", sub)
             if ok:
                 unsubscribed.append(sub)
             else:
-                failed.append({"name": sub, "status_code": status_code, "error": err})
+                failed.append(
+                    {"name": sub, "action": "unsub", "status_code": status_code, "error": err}
+                )
 
         return {
             "dry_run": False,
@@ -367,24 +580,38 @@ class RedditAPIClient:
         results: dict[str, dict[str, Any]] = {}
         user_lower = self.username.lower()
 
-        for feed in feeds:
-            raw_name = str(feed.get("feed_name") or "")
-            display_name = str(feed.get("display_name") or raw_name)
-            description_md = str(feed.get("description_md") or "")
-            icon_name = str(feed.get("icon_name") or "")
-            visibility = str(feed.get("visibility") or "private")
-            subreddits = [str(s) for s in feed.get("subreddits", [])]
-
-            try:
-                partitions = _partition_feed_subreddits(raw_name, display_name, subreddits)
-            except ValueError as exc:
-                err_key = raw_name or "<empty>"
+        for idx, feed in enumerate(feeds or []):
+            if not isinstance(feed, dict):
+                err_key = f"<invalid_feed_{idx}>"
                 results[err_key] = {
                     "status": "failed",
                     "http_code": None,
                     "endpoint": f"/api/multi/user/{user_lower}/m/{err_key}",
                     "path": f"/user/{user_lower}/m/{err_key}",
-                    "subreddits": subreddits,
+                    "subreddits": [],
+                    "error": f"Custom feed entry at index {idx} must be an object, got {type(feed).__name__}.",
+                }
+                continue
+
+            raw_name = str(feed.get("feed_name") or "").strip()
+            display_name = str(feed.get("display_name") or raw_name)
+            description_md = str(feed.get("description_md") or "")
+            icon_name = str(feed.get("icon_name") or "")
+            raw_visibility = str(feed.get("visibility") or "private").strip().lower()
+            visibility = raw_visibility if raw_visibility in _VALID_VISIBILITIES else "private"
+            raw_subs = feed.get("subreddits")
+            subreddits = list(raw_subs) if isinstance(raw_subs, list) else []
+
+            try:
+                partitions = _partition_feed_subreddits(raw_name, display_name, subreddits)
+            except ValueError as exc:
+                err_key = raw_name or f"<empty_{idx}>" if "<empty>" in results else (raw_name or "<empty>")
+                results[err_key] = {
+                    "status": "failed",
+                    "http_code": None,
+                    "endpoint": f"/api/multi/user/{user_lower}/m/{err_key}",
+                    "path": f"/user/{user_lower}/m/{err_key}",
+                    "subreddits": [c for s in subreddits if (c := _clean_subreddit_name(s))],
                     "error": str(exc),
                 }
                 continue
@@ -417,7 +644,7 @@ class RedditAPIClient:
 
                 try:
                     resp = self._request("PUT", endpoint, data=form_data)
-                    if resp.status_code not in (200, 201, 400, 401, 403):
+                    if resp.status_code not in _SKIP_POST_FALLBACK_STATUSES:
                         resp = self._request("POST", endpoint, data=form_data)
                 except requests.RequestException as exc:
                     results[chunk_name] = {
@@ -426,7 +653,7 @@ class RedditAPIClient:
                         "endpoint": endpoint,
                         "path": multipath,
                         "subreddits": chunk_subs,
-                        "error": str(exc),
+                        "error": f"Network error syncing custom feed '{chunk_name}': {exc}",
                     }
                     continue
 
@@ -435,7 +662,9 @@ class RedditAPIClient:
                     try:
                         body = resp.json()
                         if isinstance(body, dict):
-                            resp_path = str(body.get("data", {}).get("path") or multipath)
+                            data_block = body.get("data")
+                            if isinstance(data_block, dict) and data_block.get("path"):
+                                resp_path = str(data_block["path"])
                     except ValueError:
                         pass
                     results[chunk_name] = {
@@ -453,18 +682,25 @@ class RedditAPIClient:
                         "endpoint": endpoint,
                         "path": multipath,
                         "subreddits": chunk_subs,
-                        "error": resp.text[:300],
+                        "error": _extract_error_detail(resp),
                     }
 
         return results
 
     def delete_custom_feed(self, path_or_name: str, dry_run: bool = False) -> bool:
-        """Delete a custom feed by path (/user/.../m/...) or validated feed_name."""
-        if path_or_name.startswith("/user/"):
-            endpoint = f"/api/multi{path_or_name}"
+        """Delete a custom feed by validated path (/user/.../m/...) or validated feed_name."""
+        if not isinstance(path_or_name, str) or not path_or_name.strip():
+            raise ValueError("Custom feed path or name must be a non-empty string.")
+        cleaned = path_or_name.strip()
+        if cleaned.startswith("/user/"):
+            if ".." in cleaned or "?" in cleaned or "#" in cleaned or not _MULTI_PATH_RE.fullmatch(cleaned):
+                raise ValueError(
+                    f"Invalid custom feed path {path_or_name!r}; expected '/user/<username>/m/<feed_name>'."
+                )
+            endpoint = f"/api/multi{cleaned.rstrip('/')}"
         else:
-            validate_feed_name(path_or_name)
-            endpoint = f"/api/multi/user/{self.username.lower()}/m/{path_or_name}"
+            validate_feed_name(cleaned)
+            endpoint = f"/api/multi/user/{self.username.lower()}/m/{cleaned}"
         if dry_run:
             return True
         try:
@@ -475,25 +711,39 @@ class RedditAPIClient:
 
     def search_subreddits(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
         """Search Reddit communities via /subreddits/search?raw_json=1."""
-        if not query or not query.strip():
+        if not isinstance(query, str) or not query.strip():
             return []
+        if isinstance(limit, bool):
+            raise ValueError("limit must be an integer.")
         bounded_limit = max(1, min(int(limit), 100))
-        resp = self._request(
-            "GET",
-            "/subreddits/search",
-            params={"q": query.strip(), "limit": bounded_limit},
-        )
-        resp.raise_for_status()
-        payload = resp.json()
-        listing = payload.get("data", {}) if isinstance(payload, dict) else {}
+        try:
+            resp = self._request(
+                "GET",
+                "/subreddits/search",
+                params={"q": query.strip(), "limit": bounded_limit},
+            )
+        except requests.RequestException as exc:
+            hint = "Check your internet connection and verify https://oauth.reddit.com is reachable."
+            raise RedditAPIError(
+                f"Network error searching Reddit subreddits for {query!r}: {exc}",
+                endpoint="/subreddits/search",
+                code="reddit_network_error",
+                hint=hint,
+            ) from exc
+        payload = self._parse_json_response(resp, "/subreddits/search")
+        listing = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(listing, dict):
+            return []
 
         results: list[dict[str, Any]] = []
-        for child in listing.get("children", []):
-            if not isinstance(child, dict):
-                continue
-            sub_data = child.get("data", {})
-            if isinstance(sub_data, dict):
-                rec = _normalize_subreddit_record(sub_data)
-                if rec["name"]:
-                    results.append(rec)
+        children = listing.get("children")
+        if isinstance(children, list):
+            for child in children:
+                if not isinstance(child, dict):
+                    continue
+                sub_data = child.get("data")
+                if isinstance(sub_data, dict):
+                    rec = _normalize_subreddit_record(sub_data)
+                    if rec["name"]:
+                        results.append(rec)
         return results

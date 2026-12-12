@@ -846,5 +846,208 @@ class TestResumeParser(unittest.TestCase):
         self.assertNotIn("itemize", terms)
 
 
+class TestMinerAndTokenizerEdgeCases(unittest.TestCase):
+    def test_tokenizer_handles_empty_none_non_ascii_and_list_ontology(self) -> None:
+        tok = TechnicalTokenizer()
+        self.assertEqual(tok.tokenize(""), [])
+        self.assertEqual(tok.tokenize(None), [])  # type: ignore[arg-type]
+        self.assertEqual(tok.tokenize("日本語 プログラミング 🚀"), [])
+        self.assertEqual(canonicalize_token(None), "")  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            list_ont = Path(tmp) / "list_ont.json"
+            list_ont.write_text(
+                json.dumps([{"name": "Sub", "keywords": ["zero copy", "rust"]}]),
+                encoding="utf-8",
+            )
+            phrases = load_ontology_phrases(list_ont)
+            self.assertIn("zero copy", phrases)
+
+            corrupt_ont = Path(tmp) / "corrupt.json"
+            corrupt_ont.write_bytes(b"\xff\xfe{bad")
+            self.assertEqual(load_ontology_phrases(corrupt_ont), [])
+
+    def test_workspace_empty_broken_symlinks_non_utf8_permissions_and_cap(self) -> None:
+        import rcurator.sources.workspace as ws_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Empty directory emits warning and returns []
+            empty_dir = Path(tmp) / "empty"
+            empty_dir.mkdir()
+            scanner = WorkspaceScanner()
+            self.assertEqual(scanner.scan(empty_dir), [])
+            self.assertTrue(scanner.last_warnings)
+            self.assertEqual(scanner.last_diagnostics["files_scanned"], 0)
+
+            # 2. Broken symlinks, binary files, non-UTF8 files, syntax-error .py
+            proj = Path(tmp) / "proj"
+            proj.mkdir()
+            (proj / "broken_file_link.py").symlink_to(proj / "does_not_exist.py")
+            (proj / "broken_dir_link").symlink_to(proj / "no_such_dir")
+            (proj / "latin1.md").write_bytes(b"# Caf\xe9 Rust\nUsing \xff\xfe PyTorch\n")
+            (proj / "bad_syntax.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+            (proj / "good.py").write_text("import polars\n", encoding="utf-8")
+            (proj / "img.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00")
+
+            evs = scanner.scan(proj)
+            terms = {e.term for e in evs}
+            self.assertIn("polars", terms)
+            self.assertIn("rust", terms)
+            self.assertIn("pytorch", terms)
+            self.assertGreaterEqual(scanner.last_diagnostics["skipped_symlinks"], 2)
+            self.assertGreaterEqual(scanner.last_diagnostics["skipped_binary_files"], 1)
+
+            # 3. Unreadable subdirectory records warning and still scans siblings (skip if root)
+            if os.geteuid() != 0:
+                locked = proj / "locked_subdir"
+                locked.mkdir()
+                (locked / "hidden.py").write_text("import numpy\n", encoding="utf-8")
+                locked.chmod(0o000)
+                try:
+                    evs_perm = scanner.scan(proj)
+                    self.assertTrue(any(e.term == "polars" for e in evs_perm))
+                    self.assertGreaterEqual(
+                        scanner.last_diagnostics["skipped_permission_errors"], 1
+                    )
+                    self.assertTrue(
+                        any("permission" in w.lower() for w in scanner.last_warnings)
+                    )
+                    # Unreadable root directory raises PermissionError
+                    with self.assertRaises(PermissionError):
+                        scanner.scan(locked)
+                finally:
+                    locked.chmod(0o755)
+
+            # 4. Huge repo hitting MAX_FILES cap sets truncated=True and warns
+            many_dir = Path(tmp) / "many"
+            many_dir.mkdir()
+            for i in range(6):
+                (many_dir / f"f{i}.py").write_text("import httpx\n", encoding="utf-8")
+            with mock.patch.object(ws_mod, "MAX_FILES", 3):
+                scanner.scan(many_dir)
+                self.assertTrue(scanner.last_diagnostics["truncated"])
+                self.assertEqual(scanner.last_diagnostics["files_scanned"], 3)
+                self.assertTrue(any("cap" in w.lower() for w in scanner.last_warnings))
+
+    def test_github_offline_corrupt_cache_empty_repos_and_bad_json(self) -> None:
+        import requests
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Offline / DNS failure without cache raises RuntimeError + warning
+            offline_sess = mock.Mock()
+            offline_sess.get.side_effect = requests.ConnectionError("DNS lookup failed")
+            miner_off = GitHubMiner(cache_dir=Path(tmp) / "off", session=offline_sess)
+            with self.assertRaises(RuntimeError) as ctx:
+                miner_off.mine("octo")
+            self.assertIn("DNS lookup failed", str(ctx.exception))
+            self.assertTrue(miner_off.last_warnings)
+
+            # 2. Corrupt ETag cache (invalid JSON + missing payload) ignored and refetched cleanly
+            corrupt_cache = Path(tmp) / "corrupt"
+            corrupt_cache.mkdir()
+            ok_sess = mock.Mock()
+            ok_sess.get.side_effect = lambda url, headers=None, timeout=10.0: (
+                _FakeHTTPResponse(200, {"bio": "Rust dev", "company": ""}, {"ETag": '"v2"'})
+                if url.endswith("/users/octo")
+                else _FakeHTTPResponse(200, [], {"ETag": '"v2"'})
+            )
+            miner_corrupt = GitHubMiner(cache_dir=corrupt_cache, session=ok_sess)
+            profile_url = "https://api.github.com/users/octo"
+            repos_url = "https://api.github.com/users/octo/repos?per_page=100&sort=pushed"
+            miner_corrupt._cache_path(profile_url).write_bytes(b"\xff\xfe{truncated")
+            miner_corrupt._cache_path(repos_url).write_text(
+                json.dumps({"etag": '"stale_no_payload"'}), encoding="utf-8"
+            )
+            evs = miner_corrupt.mine("octo")
+            self.assertTrue(any(e.term == "rust" for e in evs))
+            self.assertTrue(
+                any("Corrupt" in w or "Malformed" in w for w in miner_corrupt.last_warnings)
+            )
+
+            # 3. Offline fallback uses valid disk cache seamlessly
+            miner_stale = GitHubMiner(cache_dir=corrupt_cache, session=offline_sess)
+            evs_stale = miner_stale.mine("octo")
+            self.assertTrue(any(e.term == "rust" for e in evs_stale))
+            self.assertGreaterEqual(miner_stale.last_diagnostics["stale_fallbacks"], 1)
+
+            # 4. Empty repos + empty bio emits informative warning
+            empty_sess = mock.Mock()
+            empty_sess.get.side_effect = lambda url, headers=None, timeout=10.0: (
+                _FakeHTTPResponse(200, {"bio": "", "company": ""})
+                if url.endswith("/users/ghostuser")
+                else _FakeHTTPResponse(200, [])
+            )
+            miner_empty = GitHubMiner(cache_dir=Path(tmp) / "empty", session=empty_sess)
+            self.assertEqual(miner_empty.mine("ghostuser"), [])
+            self.assertTrue(
+                any("no public repositories" in w for w in miner_empty.last_warnings)
+            )
+
+            # 5. Malformed JSON on HTTP 200 raises RuntimeError on required profile
+            bad_json_resp = mock.Mock(status_code=200, headers={})
+            bad_json_resp.json.side_effect = ValueError("Expecting value")
+            bad_sess = mock.Mock()
+            bad_sess.get.return_value = bad_json_resp
+            miner_bad = GitHubMiner(cache_dir=Path(tmp) / "badjson", session=bad_sess)
+            with self.assertRaises(RuntimeError) as ctx_bad:
+                miner_bad.mine("octo")
+            self.assertIn("invalid JSON", str(ctx_bad.exception))
+
+    def test_resume_missing_unsupported_empty_corrupt_and_scanned_pdf(self) -> None:
+        parser = ResumeParser()
+        with tempfile.TemporaryDirectory() as tmp:
+            # Missing file
+            with self.assertRaises(FileNotFoundError):
+                parser.parse_file(Path(tmp) / "missing.pdf")
+
+            # Directory path
+            with self.assertRaises(ValueError):
+                parser.parse_file(Path(tmp))
+
+            # Unsupported extension
+            docx = Path(tmp) / "cv.docx"
+            docx.write_bytes(b"fake docx")
+            with self.assertRaises(ValueError) as ctx_ext:
+                parser.parse_file(docx)
+            self.assertIn("Supported:", str(ctx_ext.exception))
+
+            # Empty bytes
+            self.assertEqual(parser.parse_bytes(b"", filename="empty.pdf"), [])
+            self.assertEqual(parser.last_diagnostics["extractor_tier"], "none")
+            self.assertTrue(any("empty" in w.lower() for w in parser.last_warnings))
+
+            # Scanned (image-only) PDF with no text operators across all 3 tiers
+            scanned_pdf = _build_synthetic_pdf(
+                [
+                    (1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+                    (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+                    (3, b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>"),
+                    (4, b"<< /Length 12 >>\nstream\nq 100 0 0 100 0 0 cm /Im1 Do Q\nendstream"),
+                ]
+            )
+            with (
+                mock.patch("rcurator.sources.resume.shutil.which", return_value=None),
+                mock.patch("rcurator.sources.resume.os.path.isfile", return_value=False),
+                mock.patch("rcurator.sources.resume.importlib.import_module", side_effect=ImportError),
+            ):
+                evs_scanned = parser.parse_bytes(scanned_pdf, filename="scanned.pdf")
+            self.assertEqual(evs_scanned, [])
+            self.assertEqual(parser.last_diagnostics["extractor_tier"], "pure_python")
+            self.assertTrue(
+                any("scanned" in w.lower() or "no extractable text" in w.lower() for w in parser.last_warnings)
+            )
+            self.assertGreaterEqual(len(parser.last_diagnostics["fallback_reasons"]), 2)
+
+            # Corrupt binary garbage saved as .pdf falls back cleanly without crashing
+            with (
+                mock.patch("rcurator.sources.resume.shutil.which", return_value=None),
+                mock.patch("rcurator.sources.resume.os.path.isfile", return_value=False),
+                mock.patch("rcurator.sources.resume.importlib.import_module", side_effect=ImportError),
+            ):
+                evs_corrupt = parser.parse_bytes(b"%PDF-1.4\x00\xffcorrupt<<>>stream", filename="corrupt.pdf")
+            self.assertEqual(evs_corrupt, [])
+            self.assertTrue(parser.last_warnings)
+
+
 if __name__ == "__main__":
     unittest.main()

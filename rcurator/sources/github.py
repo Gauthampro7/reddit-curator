@@ -54,7 +54,11 @@ def compute_repo_weight(
             days_old = 0.0
 
     recency_decay = math.exp(-(math.log(2.0) / 365.0) * days_old)
-    stars = max(0, int(repo.get("stargazers_count", 0) or 0))
+    raw_stars = repo.get("stargazers_count", 0)
+    try:
+        stars = max(0, int(raw_stars or 0))
+    except (TypeError, ValueError):
+        stars = 0
     star_factor = 1.0 + 0.35 * math.log1p(stars)
     weight = fork_factor * recency_decay * star_factor
     if starred:
@@ -82,6 +86,7 @@ class GitHubMiner:
         self._timeout = float(timeout)
         self.last_request_count = 0
         self.last_warnings: list[str] = []
+        self.last_diagnostics: dict[str, Any] = {}
 
     def _ensure_cache_dir(self) -> None:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -100,33 +105,46 @@ class GitHubMiner:
             return None
         try:
             data = json.loads(cpath.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else None
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self.last_warnings.append(
+                f"Corrupt GitHub cache entry ignored for {url} ({exc}); refetching."
+            )
             return None
+        if not isinstance(data, dict) or "payload" not in data:
+            self.last_warnings.append(
+                f"Malformed GitHub cache entry ignored for {url}; refetching."
+            )
+            return None
+        return data
 
     def _write_cache(self, url: str, etag: str | None, payload: Any) -> None:
-        self._ensure_cache_dir()
-        cpath = self._cache_path(url)
-        record = {
-            "url": url,
-            "etag": etag,
-            "cached_at": datetime.now(timezone.utc).isoformat(),
-            "payload": payload,
-        }
-        tmp = cpath.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(record, fh)
-        except Exception:
-            if tmp.exists():
-                tmp.unlink(missing_ok=True)
-            raise
-        os.replace(tmp, cpath)
-        try:
-            os.chmod(cpath, 0o600)
-        except OSError:
-            pass
+            self._ensure_cache_dir()
+            cpath = self._cache_path(url)
+            record = {
+                "url": url,
+                "etag": etag,
+                "cached_at": datetime.now(timezone.utc).isoformat(),
+                "payload": payload,
+            }
+            tmp = cpath.with_suffix(".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(record, fh)
+            except Exception:
+                if tmp.exists():
+                    tmp.unlink(missing_ok=True)
+                raise
+            os.replace(tmp, cpath)
+            try:
+                os.chmod(cpath, 0o600)
+            except OSError:
+                pass
+        except OSError as exc:
+            self.last_warnings.append(
+                f"Could not write GitHub disk cache ({exc}); continuing without caching."
+            )
 
     def _cached_get(
         self,
@@ -137,7 +155,10 @@ class GitHubMiner:
     ) -> Any:
         if state["requests_made"] >= MAX_GET_BUDGET:
             cached = self._read_cache(url)
-            return cached.get("payload") if cached else None
+            if cached is not None:
+                state["cache_hits"] += 1
+                return cached.get("payload")
+            return None
 
         cached = self._read_cache(url)
         headers: dict[str, str] = {
@@ -154,6 +175,7 @@ class GitHubMiner:
             resp = self._session.get(url, headers=headers, timeout=self._timeout)
         except requests.RequestException as exc:
             if cached is not None:
+                state["stale_fallbacks"] += 1
                 self.last_warnings.append(f"GitHub request failed for {url} ({exc}); using stale cache.")
                 return cached.get("payload")
             msg = f"GitHub request failed for {url}: {exc}"
@@ -170,16 +192,31 @@ class GitHubMiner:
                 pass
 
         if resp.status_code == 304 and cached is not None:
+            state["cache_hits"] += 1
             return cached.get("payload")
 
         if resp.status_code == 200:
-            payload = resp.json()
+            try:
+                payload = resp.json()
+            except ValueError as exc:
+                if cached is not None:
+                    state["stale_fallbacks"] += 1
+                    self.last_warnings.append(
+                        f"GitHub returned invalid JSON for {url} ({exc}); using stale cache."
+                    )
+                    return cached.get("payload")
+                msg = f"GitHub returned invalid JSON for {url}: {exc}"
+                self.last_warnings.append(msg)
+                if required:
+                    raise RuntimeError(msg) from exc
+                return None
             etag = resp.headers.get("ETag")
             self._write_cache(url, etag, payload)
             return payload
 
         if resp.status_code in (403, 429):
             if cached is not None:
+                state["stale_fallbacks"] += 1
                 self.last_warnings.append(
                     f"GitHub HTTP {resp.status_code} for {url}; using stale cache."
                 )
@@ -197,10 +234,12 @@ class GitHubMiner:
                 if required:
                     raise RuntimeError(msg)
                 return None
+            state["stale_fallbacks"] += 1
             self.last_warnings.append(f"GitHub HTTP 404 for {url}; using stale cache.")
             return cached.get("payload")
 
         if cached is not None:
+            state["stale_fallbacks"] += 1
             self.last_warnings.append(f"GitHub HTTP {resp.status_code} for {url}; using stale cache.")
             return cached.get("payload")
         msg = f"GitHub HTTP {resp.status_code} for {url}"
@@ -211,17 +250,23 @@ class GitHubMiner:
 
     def mine(self, username: str) -> list[SignalEvidence]:
         """Mine public profile, repos, starred repos, and top READMEs for username."""
-        uname = username.strip().lstrip("@")
+        uname = str(username or "").strip().lstrip("@")
         if not _USERNAME_RE.match(uname):
             raise ValueError(f"Invalid GitHub username: {username!r}")
 
         self.last_warnings = []
+        self.last_diagnostics = {}
         state: dict[str, Any] = {
             "requests_made": 0,
             "rate_remaining": 5000 if self.token else 60,
+            "cache_hits": 0,
+            "stale_fallbacks": 0,
         }
         evidences: list[SignalEvidence] = []
         now = datetime.now(timezone.utc)
+        repos_count = 0
+        starred_count = 0
+        readmes_count = 0
 
         try:
             profile_url = f"{GITHUB_API_BASE}/users/{uname}"
@@ -234,9 +279,11 @@ class GitHubMiner:
 
             repos_data = self._cached_get(repos_url, state, required=False)
             repos = repos_data if isinstance(repos_data, list) else []
+            repos_count = len(repos)
 
             starred_data = self._cached_get(starred_url, state, required=False)
             starred = starred_data if isinstance(starred_data, list) else []
+            starred_count = len(starred)
 
             weighted_owned: list[tuple[float, dict[str, Any]]] = []
             for repo in repos:
@@ -261,7 +308,9 @@ class GitHubMiner:
                 if state["rate_remaining"] <= README_MIN_RATE_REMAINING:
                     stale_readme = self._read_cache(readme_url)
                     if stale_readme is not None and isinstance(stale_readme.get("payload"), dict):
+                        state["cache_hits"] += 1
                         self._extract_readme(uname, rname, stale_readme["payload"], omega, evidences)
+                        readmes_count += 1
                         continue
                     self.last_warnings.append(
                         f"GitHub rate limit low ({state['rate_remaining']} remaining); skipped README fetch."
@@ -272,8 +321,25 @@ class GitHubMiner:
                 readme_obj = self._cached_get(readme_url, state, required=False)
                 if isinstance(readme_obj, dict):
                     self._extract_readme(uname, rname, readme_obj, omega, evidences)
+                    readmes_count += 1
+
+            if repos_count == 0 and starred_count == 0 and not evidences:
+                self.last_warnings.append(
+                    f"GitHub user '{uname}' has no public repositories, starred repos, or profile bio signals."
+                )
         finally:
             self.last_request_count = state["requests_made"]
+            self.last_diagnostics = {
+                "username": uname,
+                "requests_made": state["requests_made"],
+                "rate_remaining": state["rate_remaining"],
+                "cache_hits": state["cache_hits"],
+                "stale_fallbacks": state["stale_fallbacks"],
+                "repos_scanned": repos_count,
+                "starred_scanned": starred_count,
+                "readmes_scanned": readmes_count,
+                "evidences_count": len(evidences),
+            }
 
         return evidences
 

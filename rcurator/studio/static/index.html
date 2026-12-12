@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>reddit-curator // Web Studio v2.0</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%230284c7' stroke-width='2'%3E%3Cpolygon points='12 2 21 7 21 17 12 22 3 17 3 7'/%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/styles.css">
   <script src="/static/app.js" defer></script>
 </head>
@@ -29,9 +30,10 @@
         <button id="btn-mode-easy" type="button" class="mode-btn active" aria-pressed="true">Easy</button>
         <button id="btn-mode-advanced" type="button" class="mode-btn" aria-pressed="false">Advanced</button>
       </div>
+      <button id="btn-theme-toggle" type="button" class="btn btn-secondary btn-sm" aria-pressed="false" title="Switch between Light and Dark theme">Dark Mode</button>
       <button id="btn-about" type="button" class="btn btn-secondary btn-sm" aria-pressed="false" title="Why Reverse Passive Marketing works (?)">About &amp; Philosophy</button>
-      <span id="pill-cdp" class="status-pill status-off adv-only">CDP: offline</span>
-      <span id="pill-auth" class="status-pill status-off">Reddit: disconnected</span>
+      <button id="pill-cdp" type="button" class="status-pill status-off adv-only" title="Click to inspect browser CDP connection">CDP: offline</button>
+      <button id="pill-auth" type="button" class="status-pill status-off" title="Click to check Reddit connection">Reddit: disconnected</button>
       <span id="pill-ontology" class="status-pill status-info adv-only">Ontology: --</span>
       <input id="import-manifest-input" type="file" accept=".json,application/json" hidden>
       <button id="btn-import-manifest" type="button" class="btn btn-secondary btn-sm adv-only" title="Open custom preset or manifest JSON (Ctrl+O)">Open JSON</button>
@@ -94,16 +96,17 @@
           </div>
         </div>
         <p class="panel-desc">Pick a ready-made topic pack below, or drop/open your own custom <code>.json</code> manifest file.</p>
+        <div id="easy-import-feedback" class="easy-banner hidden" role="status" aria-live="polite"></div>
         <div class="toolbar">
           <input id="easy-preset-search" class="input input-sm" type="search" placeholder="Search topic packs...">
           <div id="easy-category-chips" class="chip-row chip-row-inline" role="group" aria-label="Filter topic packs by category"></div>
         </div>
-        <div id="easy-preset-grid" class="easy-preset-grid"></div>
+        <div id="easy-preset-grid" class="easy-preset-grid" aria-live="polite"></div>
         <div id="easy-preset-preview" class="easy-preview hidden" aria-live="polite"></div>
       </article>
 
       <div class="grid-2 mt-gap">
-        <article class="panel easy-step">
+        <article id="easy-step-2" class="panel easy-step">
           <div class="panel-head">
             <div class="easy-step-title">
               <span class="easy-step-num">2</span>
@@ -119,7 +122,7 @@
           </div>
         </article>
 
-        <article class="panel easy-step">
+        <article id="easy-step-3" class="panel easy-step">
           <div class="panel-head">
             <div class="easy-step-title">
               <span class="easy-step-num">3</span>
@@ -127,11 +130,12 @@
             </div>
           </div>
           <p class="panel-desc">Follows your chosen communities, creates topic feeds, and switches your home feed to Following.</p>
+          <div id="easy-apply-readiness" class="meta-line easy-readiness" aria-live="polite"></div>
           <div class="action-row">
             <button id="easy-btn-preview" type="button" class="btn btn-secondary">Preview Changes (No Login Needed)</button>
             <button id="easy-btn-apply" type="button" class="btn btn-primary btn-lg">Apply to My Reddit</button>
           </div>
-          <div id="easy-apply-result" class="easy-banner hidden"></div>
+          <div id="easy-apply-result" class="easy-banner hidden" role="status" aria-live="polite"></div>
         </article>
       </div>
     </section>
@@ -186,6 +190,8 @@
               <button type="button" class="chip chip-btn" data-query="pytorch llm quantization cuda triton">local ml + inference</button>
             </div>
           </div>
+
+          <div id="lab-source-status" class="source-readiness-bar" aria-live="polite"></div>
         </article>
 
         <article class="panel">
@@ -235,13 +241,15 @@
             <input id="check-discover-online" type="checkbox">
             <span>Enable optional Reddit online subreddit discovery (requires active CDP session)</span>
           </label>
+          <div id="lab-discover-hint" class="field-hint" aria-live="polite"></div>
 
-          <div class="action-row">
+          <div class="action-row mt-sm">
             <button id="btn-generate" type="button" class="btn btn-primary btn-lg">Generate Personalized Preset</button>
             <button id="btn-reset-ratio" type="button" class="btn btn-ghost">Reset 40/35/25</button>
           </div>
 
-          <div id="lab-result-banner" class="result-banner hidden"></div>
+          <div id="lab-progress-tracker" class="progress-tracker hidden" aria-live="polite"></div>
+          <div id="lab-result-banner" class="result-banner hidden" role="status" aria-live="polite"></div>
         </article>
       </div>
     </section>
@@ -260,7 +268,7 @@
 
         <div id="inspector-editor-bar" class="inspector-editor-bar hidden">
           <div class="inspector-editor-row">
-            <input id="inspector-add-sub" class="input input-sm" type="text" placeholder="Add r/subreddit (e.g. zig)">
+            <input id="inspector-add-sub" class="input input-sm input-wide" type="text" placeholder="Add r/subreddit (e.g. zig)">
             <select id="inspector-add-pillar" class="input input-sm" aria-label="Pillar for new subreddit">
               <option value="domain_priming">Domain Priming</option>
               <option value="cognitive_curiosity">Cognitive Curiosity</option>
@@ -272,14 +280,15 @@
             <button id="btn-inspector-add-sub" type="button" class="btn btn-secondary btn-sm">+ Add Subreddit</button>
           </div>
           <div class="inspector-editor-row">
-            <input id="inspector-new-feed-name" class="input input-sm" type="text" placeholder="New Custom Feed name (e.g. systems_deep)">
+            <input id="inspector-new-feed-name" class="input input-sm input-wide" type="text" placeholder="New feed name (e.g. systems_deep)">
             <button id="btn-inspector-add-feed" type="button" class="btn btn-ghost btn-sm">+ New Custom Feed</button>
             <div id="inspector-feeds-list" class="chip-row chip-row-inline"></div>
           </div>
+          <div id="inspector-editor-feedback" class="field-hint field-error hidden" role="alert"></div>
         </div>
 
         <div class="toolbar">
-          <input id="inspector-search" class="input input-sm" type="search" placeholder="Filter by subreddit, term, or bridge...">
+          <input id="inspector-search" class="input input-sm input-search-grow" type="search" placeholder="Filter by subreddit, term, or bridge...">
           <select id="inspector-pillar" class="input input-sm">
             <option value="all">All Pillars</option>
             <option value="aesthetic_leisure">Aesthetic Leisure</option>
@@ -327,6 +336,7 @@
             <button id="btn-mix-blend" type="button" class="btn btn-primary">Blend Presets</button>
             <button id="btn-mix-clear" type="button" class="btn btn-ghost">Clear</button>
           </div>
+          <div id="mixer-result-banner" class="result-banner hidden" role="status" aria-live="polite"></div>
         </article>
       </div>
     </section>
@@ -342,6 +352,7 @@
             <button id="btn-audit-live" type="button" class="btn btn-secondary btn-sm">Audit Live Account</button>
           </div>
         </div>
+        <div id="analytics-status-banner" class="easy-banner hidden" role="status" aria-live="polite"></div>
 
         <div class="analytics-top">
           <div class="chart-card">
@@ -389,6 +400,7 @@
             <div class="field-group">
               <label class="field-label" for="input-cdp-port">CDP Port</label>
               <input id="input-cdp-port" class="input" type="number" min="1024" max="65535" value="9222">
+              <div id="console-cdp-port-error" class="field-hint field-error hidden" role="alert"></div>
             </div>
           </div>
 
@@ -405,6 +417,7 @@
             <span class="badge badge-aes">Pre-Sync Snapshot</span>
           </div>
           <p class="panel-desc">Preview subscription and Custom Feed deltas before touching Reddit. Unsubscribing unmanaged communities is opt-in only.</p>
+          <div id="console-sync-readiness" class="meta-line easy-readiness" aria-live="polite"></div>
 
           <div class="grid-2-tight">
             <label class="checkbox-row">
@@ -422,7 +435,7 @@
             <button id="btn-sync-dry" type="button" class="btn btn-ghost">Dry-Run Sync</button>
             <button id="btn-sync-live" type="button" class="btn btn-primary">One-Shot Sync</button>
           </div>
-          <div id="diff-preview-box" class="diff-box"></div>
+          <div id="diff-preview-box" class="diff-box" aria-live="polite"></div>
         </article>
       </div>
 
@@ -431,7 +444,7 @@
           <h2>Snapshot History &amp; Rollback</h2>
           <button id="btn-refresh-snapshots" type="button" class="btn btn-ghost btn-sm">Refresh Snapshots</button>
         </div>
-        <div id="snapshots-table-wrap" class="table-wrap"></div>
+        <div id="snapshots-table-wrap" class="table-wrap" aria-live="polite"></div>
       </article>
     </section>
 
@@ -445,6 +458,7 @@
           </div>
           <button id="btn-about-close" type="button" class="btn btn-secondary btn-sm">&larr; Back to Studio</button>
         </div>
+        <div id="about-status-banner" class="easy-banner hidden" role="status" aria-live="polite"></div>
         <blockquote id="about-motto" class="about-motto"></blockquote>
         <p id="about-spark-summary" class="panel-desc"></p>
         <div id="about-counts-row" class="chip-row"></div>

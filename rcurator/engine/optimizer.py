@@ -67,9 +67,19 @@ def normalize_target_ratio(
     target_ratio: tuple[float, float, float] | list[float],
 ) -> dict[str, float]:
     """Normalize (aes, cog, dom) ratio to a valid probability simplex."""
-    if len(target_ratio) != 3:
+    if not isinstance(target_ratio, (tuple, list)) or len(target_ratio) != 3:
         raise ValueError("target_ratio must have exactly 3 entries (aes, cog, dom)")
-    vals = [max(0.0, float(x)) for x in target_ratio]
+    vals: list[float] = []
+    for x in target_ratio:
+        if isinstance(x, bool):
+            raise ValueError("target_ratio entries must be finite numeric values")
+        try:
+            fx = float(x)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("target_ratio entries must be finite numeric values") from exc
+        if not math.isfinite(fx):
+            raise ValueError("target_ratio entries must be finite numeric values")
+        vals.append(max(0.0, fx))
     total = sum(vals)
     if total <= 0.0:
         return {
@@ -166,35 +176,49 @@ class GoldenRatioOptimizer:
         target_ratio: tuple[float, float, float] | list[float] = (40, 35, 25),
         tier1_count: int = 18,
     ) -> OptimizationResult:
-        if int(tier1_count) < 3:
+        if isinstance(tier1_count, bool):
+            raise ValueError(f"tier1_count must be an integer >= 3, got {tier1_count!r}")
+        try:
+            k_req = int(tier1_count)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"tier1_count must be an integer >= 3, got {tier1_count!r}") from exc
+        if k_req < 3:
             raise ValueError(f"tier1_count must be >= 3, got {tier1_count}")
 
         tau = normalize_target_ratio(target_ratio)
         all_records = self.ontology.all_subreddits()
-        k_target = min(int(tier1_count), len(all_records))
+        k_target = min(k_req, len(all_records))
         if k_target < 3:
             raise ValueError(
                 f"Ontology has only {len(all_records)} subreddits; need at least 3"
             )
 
+        def _clean_score(mapping: dict[str, float], key: str) -> float:
+            raw = mapping.get(key, 0.0)
+            try:
+                v = float(raw)
+            except (TypeError, ValueError):
+                return 0.0
+            return v if math.isfinite(v) and v > 0.0 else 0.0
+
         # Compute per-pillar max relevance for fair pillar normalization
         max_rel_by_cat: dict[str, float] = {c: 0.0 for c in CATEGORIES}
         for rec in all_records:
-            rel = max(0.0, float(fused_relevance.get(rec.name, 0.0)))
+            rel = _clean_score(fused_relevance, rec.name)
             if rel > max_rel_by_cat.get(rec.category, 0.0):
                 max_rel_by_cat[rec.category] = rel
 
         candidates: list[CandidateScore] = []
         by_cat: dict[str, list[CandidateScore]] = {c: [] for c in CATEGORIES}
         for rec in all_records:
-            rel = max(0.0, float(fused_relevance.get(rec.name, 0.0)))
+            rel = _clean_score(fused_relevance, rec.name)
             denom = max(max_rel_by_cat.get(rec.category, 0.0), EPS)
             cand = CandidateScore(
                 record=rec,
                 final_relevance=rel,
                 pillar_norm_relevance=rel / denom,
-                lexical_score=float(lexical_scores.get(rec.name, 0.0)),
-                pagerank_score=float(ppr_scores.get(rec.name, 0.0)),
+                lexical_score=_clean_score(lexical_scores, rec.name),
+                pagerank_score=_clean_score(ppr_scores, rec.name),
             )
             candidates.append(cand)
             if rec.category in by_cat:
@@ -430,8 +454,9 @@ class GoldenRatioOptimizer:
             cur_total_v = 0.0
             cur_rel_sum = 0.0
             for s in cur:
-                cur_cat_vel[s.category] += s.velocity
-                cat_counts[s.category] += 1
+                if s.category in cur_cat_vel:
+                    cur_cat_vel[s.category] += s.velocity
+                    cat_counts[s.category] += 1
                 cur_total_v += s.velocity
                 cur_rel_sum += s.pillar_norm_relevance
 

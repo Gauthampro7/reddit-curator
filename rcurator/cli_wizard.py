@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any, Callable, Sequence, TextIO
@@ -29,9 +30,12 @@ def _parse_ratio_input(raw: str) -> tuple[int, int, int]:
     parts = [p.strip() for p in text.split(",") if p.strip()]
     if len(parts) != 3:
         raise ValueError("Ratio must have exactly 3 comma-separated numbers (e.g., 40,35,25).")
-    vals = [float(p) for p in parts]
-    if any(v < 0 for v in vals) or sum(vals) <= 0:
-        raise ValueError("Ratio values must be non-negative with a positive sum.")
+    try:
+        vals = [float(p) for p in parts]
+    except ValueError as exc:
+        raise ValueError("Ratio must contain 3 valid numbers (e.g., 40,35,25).") from exc
+    if any(not math.isfinite(v) or v < 0 for v in vals) or sum(vals) <= 0:
+        raise ValueError("Ratio values must be finite non-negative numbers with a positive sum.")
     total = sum(vals)
     a = round(vals[0] * 100.0 / total)
     c = round(vals[1] * 100.0 / total)
@@ -245,6 +249,7 @@ def _append_verification_details(
 def format_run_summary(result: dict[str, Any]) -> str:
     """Format sync, dry-run, or verify execution output for human readers."""
     if result.get("mode") == "offline_dry_run":
+        reason = str(result.get("cdp_error") or result.get("reason") or "").strip()
         lines = [
             "Offline Dry-Run Preview (Chrome CDP not connected)",
             "=" * 64,
@@ -256,6 +261,8 @@ def format_run_summary(result: dict[str, Any]) -> str:
             f"({', '.join(f'r/{s}' for s in result.get('desired_priming', []))})",
             f"  Custom Feeds       : {len(result.get('custom_feeds', []))}",
         ]
+        if reason:
+            lines.append(f"  Fallback Reason    : {reason[:120]}")
         if isinstance(result.get("analytics"), dict):
             lines.append("")
             lines.append(format_audit_summary(result["analytics"], title="Manifest Diet Health"))
@@ -395,6 +402,8 @@ def _list_preset_summaries(presets_dir: Path) -> list[dict[str, Any]]:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
+        if not isinstance(data, dict):
+            continue
         items.append(
             {
                 "id": path.stem,
@@ -527,6 +536,11 @@ def _save_manifest_with_confirm(
         if save_raw.lower() in ("skip", "no", "n", ""):
             return None
         candidate = Path(save_raw).expanduser()
+        if candidate.is_dir():
+            out.write(
+                f"  Path {candidate} is a directory; enter a file path (e.g. manifest.json) or 'skip'.\n"
+            )
+            continue
         if candidate.exists():
             confirm = _prompt(
                 f"File {candidate} already exists. Overwrite? (y/n)",
@@ -537,8 +551,14 @@ def _save_manifest_with_confirm(
             if confirm.lower() not in ("y", "yes"):
                 out.write("  Skipped overwrite; choose another path or 'skip'.\n")
                 continue
-        candidate.parent.mkdir(parents=True, exist_ok=True)
-        candidate.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        try:
+            candidate.parent.mkdir(parents=True, exist_ok=True)
+            candidate.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        except OSError as exc:
+            out.write(
+                f"  Failed to save to {candidate} ({exc}); choose another path or 'skip'.\n"
+            )
+            continue
         return candidate
 
 
@@ -564,7 +584,9 @@ def _collect_mode2_evidences(
             ws_path = Path(ws_raw).expanduser()
             if ws_path.is_dir():
                 try:
-                    evidences.extend(WorkspaceScanner().scan(ws_path))
+                    ws_ev = WorkspaceScanner().scan(ws_path)
+                    evidences.extend(ws_ev)
+                    out.write(f"  + Collected {len(ws_ev)} signal(s) from workspace.\n")
                     break
                 except Exception as exc:
                     out.write(
@@ -587,7 +609,9 @@ def _collect_mode2_evidences(
             res_path = Path(res_raw).expanduser()
             if res_path.is_file():
                 try:
-                    evidences.extend(ResumeParser().parse_file(res_path))
+                    res_ev = ResumeParser().parse_file(res_path)
+                    evidences.extend(res_ev)
+                    out.write(f"  + Collected {len(res_ev)} signal(s) from resume.\n")
                     break
                 except Exception as exc:
                     out.write(
@@ -603,7 +627,9 @@ def _collect_mode2_evidences(
         )
         if gh_raw:
             try:
-                evidences.extend(GitHubMiner(token=github_token).mine(gh_raw))
+                gh_ev = GitHubMiner(token=github_token).mine(gh_raw)
+                evidences.extend(gh_ev)
+                out.write(f"  + Collected {len(gh_ev)} signal(s) from GitHub (@{gh_raw}).\n")
             except Exception as exc:
                 out.write(
                     f"  Warning: GitHub mining failed ({exc}); continuing with other sources.\n"
@@ -709,8 +735,8 @@ def run_wizard(
                         raise ValueError("Must be >= 3.")
                     tier1_count = k_val
                     break
-                except ValueError as exc:
-                    out.write(f"  Invalid count: {exc}\n")
+                except ValueError:
+                    out.write("  Invalid count: please enter a whole number >= 3.\n")
 
         manifest: dict[str, Any]
         if mode == "1":
@@ -786,10 +812,15 @@ def run_wizard(
                 try:
                     parsed: dict[str, float] = {}
                     for chunk in mix_raw.split(","):
-                        if ":" not in chunk:
-                            raise ValueError(f"Expected preset:weight in {chunk!r}")
-                        raw_ref, pw = chunk.split(":", 1)
+                        part = chunk.strip()
+                        if not part:
+                            continue
+                        if ":" not in part:
+                            raise ValueError(f"Expected preset:weight in {part!r}")
+                        raw_ref, pw = part.split(":", 1)
                         ref = raw_ref.strip()
+                        if not ref:
+                            raise ValueError(f"Missing preset key or number in {part!r}")
                         if ref.isdigit():
                             idx = int(ref)
                             if not (1 <= idx <= len(presets)):
@@ -801,10 +832,15 @@ def run_wizard(
                             pname = by_id[ref.lower()]["id"]
                         else:
                             pname = ref
-                        w_val = float(pw.strip())
-                        if w_val <= 0:
-                            raise ValueError("Weights must be positive.")
+                        try:
+                            w_val = float(pw.strip())
+                        except ValueError as exc:
+                            raise ValueError(f"Invalid numeric weight in {part!r}.") from exc
+                        if not math.isfinite(w_val) or w_val <= 0:
+                            raise ValueError("Weights must be finite numbers > 0.")
                         parsed[pname] = parsed.get(pname, 0.0) + w_val
+                    if not parsed:
+                        raise ValueError("Enter at least one preset:weight pair.")
                     manifest = PresetMixer(ontology, pdir).mix(
                         parsed, target_ratio=ratio, tier1_count=tier1_count
                     )
@@ -850,6 +886,8 @@ def run_wizard(
                 fb = ""
                 while fb not in ("1", "2", "3"):
                     fb = _prompt("Select fallback (1/2/3)", input_fn, out, default="1")
+                    if fb not in ("1", "2", "3"):
+                        out.write("  Please enter 1, 2, or 3.\n")
                 if fb == "1":
                     action_name = "dry_run"
                     sync_result = runner(manifest, True, cdp_port)
@@ -859,6 +897,7 @@ def run_wizard(
                     new_saved = _save_manifest_with_confirm(manifest, input_fn, out)
                     if new_saved is not None:
                         saved_path = new_saved
+                        out.write(f"  Saved manifest to {saved_path}\n")
                 else:
                     action_name = "exit"
 

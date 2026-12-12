@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,9 +33,46 @@ DEFAULT_ONTOLOGY_PATH = (
 )
 
 
+def _safe_finite_float(
+    value: Any,
+    default: float,
+    *,
+    min_val: float | None = None,
+    max_val: float | None = None,
+) -> float:
+    """Parse a finite float with bounds clamping; fallback to default on NaN/inf/invalid."""
+    if value is None or isinstance(value, bool):
+        res = default
+    else:
+        try:
+            res = float(value)
+        except (TypeError, ValueError):
+            res = default
+        if not math.isfinite(res):
+            res = default
+    if min_val is not None and res < min_val:
+        res = min_val
+    if max_val is not None and res > max_val:
+        res = max_val
+    return res
+
+
+def _safe_nonneg_int(value: Any, default: int = 0) -> int:
+    """Parse a non-negative integer; fallback to default on invalid/non-finite input."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        fval = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(fval):
+        return default
+    return max(0, int(fval))
+
+
 def sanitize_feed_name(raw_name: str, fallback: str = "domain_focus") -> str:
     """Sanitize a custom feed name to match Reddit's ^[a-z0-9_]{1,50}$ constraint."""
-    cleaned = _FEED_NAME_SANITIZE_RE.sub("_", raw_name.strip().lower()).strip("_")
+    cleaned = _FEED_NAME_SANITIZE_RE.sub("_", str(raw_name or "").strip().lower()).strip("_")
     cleaned = re.sub(r"_+", "_", cleaned)
     if not cleaned:
         cleaned = fallback
@@ -63,7 +101,7 @@ class SubredditRecord:
 
     @property
     def velocity(self) -> float:
-        return max(0.5, float(self.estimated_daily_posts))
+        return _safe_finite_float(self.estimated_daily_posts, 20.0, min_val=0.5)
 
     @classmethod
     def from_dict(cls, key_name: str, payload: dict[str, Any]) -> SubredditRecord:
@@ -74,24 +112,24 @@ class SubredditRecord:
         return cls(
             name=name,
             category=raw_cat,
-            domains=tuple(str(d) for d in payload.get("domains", []) if d),
-            estimated_daily_posts=max(
-                0.5, float(payload.get("estimated_daily_posts", 20.0) or 20.0)
+            domains=tuple(str(d) for d in (payload.get("domains") or []) if d),
+            estimated_daily_posts=_safe_finite_float(
+                payload.get("estimated_daily_posts"), 20.0, min_val=0.5
             ),
-            signal_density=max(
-                0.0, min(1.0, float(payload.get("signal_density", 0.85) or 0.85))
+            signal_density=_safe_finite_float(
+                payload.get("signal_density"), 0.85, min_val=0.0, max_val=1.0
             ),
-            keywords=tuple(str(k) for k in payload.get("keywords", []) if k),
-            ecosystems=tuple(str(e) for e in payload.get("ecosystems", []) if e),
+            keywords=tuple(str(k) for k in (payload.get("keywords") or []) if k),
+            ecosystems=tuple(str(e) for e in (payload.get("ecosystems") or []) if e),
             file_indicators=tuple(
-                str(f) for f in payload.get("file_indicators", []) if f
+                str(f) for f in (payload.get("file_indicators") or []) if f
             ),
             related_subreddits=tuple(
-                str(r) for r in payload.get("related_subreddits", []) if r
+                str(r) for r in (payload.get("related_subreddits") or []) if r
             ),
             description=str(payload.get("description") or "").strip(),
             is_online_candidate=bool(payload.get("is_online_candidate", False)),
-            subscribers=int(payload.get("subscribers", 0) or 0),
+            subscribers=_safe_nonneg_int(payload.get("subscribers"), 0),
         )
 
 
@@ -114,6 +152,8 @@ class OntologyRepository:
         seen_domains = set(discovered_domains)
 
         for rec in records:
+            if not rec.name or not rec.name.strip():
+                continue
             self._records[rec.name] = rec
             self._by_lower[rec.name.lower()] = rec
             for dom in rec.domains:
@@ -175,12 +215,18 @@ class OntologyRepository:
         return len(self._records)
 
     def __contains__(self, name: str) -> bool:
-        return name.lower() in self._by_lower
+        if not isinstance(name, str):
+            return False
+        return name.strip().lower() in self._by_lower
 
     def get(self, name: str) -> SubredditRecord | None:
+        if not isinstance(name, str):
+            return None
         return self._by_lower.get(name.strip().lower())
 
     def canonical_name(self, name: str) -> str:
+        if not isinstance(name, str):
+            return str(name or "").strip()
         rec = self.get(name)
         return rec.name if rec is not None else name.strip()
 
@@ -531,11 +577,20 @@ def validate_manifest(
         "cognitive_curiosity_target_pct",
         "domain_priming_target_pct",
     ):
-        try:
-            val = float(ratio.get(k, 0.0))
-        except (TypeError, ValueError):
+        raw_val = ratio.get(k, 0.0)
+        if isinstance(raw_val, bool):
             errors.append(f"golden_ratio_distribution.{k} must be numeric.")
             val = 0.0
+        else:
+            try:
+                val = float(raw_val)
+            except (TypeError, ValueError):
+                errors.append(f"golden_ratio_distribution.{k} must be numeric.")
+                val = 0.0
+            else:
+                if not math.isfinite(val):
+                    errors.append(f"golden_ratio_distribution.{k} must be a finite number.")
+                    val = 0.0
         if val < 0.0:
             errors.append(f"golden_ratio_distribution.{k} must be non-negative.")
         ratio_vals.append(val)

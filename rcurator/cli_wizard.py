@@ -58,12 +58,15 @@ def format_presets_table(presets: Sequence[dict[str, Any]]) -> str:
     ]
     for idx, p in enumerate(presets, start=1):
         row_num = p.get("_index", idx)
+        title = str(p.get("name", ""))
+        if p.get("source") == "custom":
+            title = f"{title} [custom]"
         lines.append(
             f"  {int(row_num):>3}  {str(p.get('id', '')):<30} "
             f"{int(p.get('anchor_count', 0)):>7} "
             f"{int(p.get('domain_priming_count', 0)):>7} "
             f"{int(p.get('custom_feeds_count', 0)):>5}  "
-            f"{p.get('name', '')}"
+            f"{title}"
         )
     return "\n".join(lines)
 
@@ -125,6 +128,73 @@ def format_audit_summary(audit: dict[str, Any], title: str | None = None) -> str
         lines.append("  Recommendations:")
         for rec in recs:
             lines.append(f"    * {rec}")
+    return "\n".join(lines)
+
+
+def format_rebalance_summary(
+    result: dict[str, Any],
+    saved_path: Path | None = None,
+) -> str:
+    """Format an Auto-Rebalance report showing before -> after health and swaps."""
+    manifest = result.get("manifest") or {}
+    before = result.get("before") or {}
+    after = result.get("after") or {}
+    changes = result.get("changes") or []
+    warnings = result.get("warnings") or []
+    improved = bool(result.get("improved", False))
+
+    before_health = float(before.get("composite_health_score", 0.0))
+    after_health = float(after.get("composite_health_score", 0.0))
+    score_delta = float(result.get("score_delta", after_health - before_health))
+
+    before_drift = float(before.get("golden_ratio_tvd_drift", 0.0))
+    after_drift = float(after.get("golden_ratio_tvd_drift", 0.0))
+    drift_delta = float(result.get("drift_delta", after_drift - before_drift))
+
+    before_act = before.get("actual_velocity_distribution_pct") or {}
+    after_act = after.get("actual_velocity_distribution_pct") or {}
+
+    lines = [
+        f"Auto-Rebalance Report: {manifest.get('name', 'Curated Diet')}",
+        "=" * 64,
+        f"  Improved           : {'yes' if improved else 'no (already optimal or unchanged)'}",
+        f"  Composite Health   : {before_health:.2f} -> {after_health:.2f} ({score_delta:+.2f})",
+        f"  Golden Ratio Drift : {before_drift:.4f} -> {after_drift:.4f} ({drift_delta:+.4f})",
+        f"  Actual Ratio (%)   : "
+        f"{before_act.get('aesthetic_leisure', 0):.1f}/{before_act.get('cognitive_curiosity', 0):.1f}/{before_act.get('domain_priming', 0):.1f}"
+        f" -> "
+        f"{after_act.get('aesthetic_leisure', 0):.1f}/{after_act.get('cognitive_curiosity', 0):.1f}/{after_act.get('domain_priming', 0):.1f}",
+    ]
+    if saved_path is not None:
+        lines.append(f"  Saved To           : {saved_path}")
+
+    if changes:
+        lines.append(f"  Changes Applied ({len(changes)}):")
+        for ch in changes:
+            if not isinstance(ch, dict):
+                continue
+            action = str(ch.get("action") or "change")
+            removed = ch.get("removed")
+            added = ch.get("added")
+            reason = str(ch.get("reason") or "")
+            if removed and added:
+                detail = f"r/{removed} -> r/{added}"
+            elif added:
+                detail = f"+r/{added}"
+            elif removed:
+                detail = f"-r/{removed}"
+            else:
+                detail = ""
+            suffix = f" ({reason})" if reason else ""
+            lines.append(f"    * [{action}] {detail}{suffix}".rstrip())
+    else:
+        lines.append("  Changes Applied    : none")
+
+    if warnings:
+        lines.append("  Warnings:")
+        for warn in warnings:
+            lines.append(f"    * {warn}")
+
     return "\n".join(lines)
 
 

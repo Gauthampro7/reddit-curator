@@ -30,7 +30,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 import requests
 
 from rcurator import __version__
-from rcurator.analytics import FeedHealthAuditor
+from rcurator.analytics import FeedHealthAuditor, rebalance_manifest
 from rcurator.browser import BrowserLauncher
 from rcurator.cdp_client import (
     CDPClient,
@@ -47,6 +47,7 @@ from rcurator.cli_wizard import (
     format_diff_summary,
     format_manifest_summary,
     format_presets_table,
+    format_rebalance_summary,
     format_rollback_summary,
     format_run_summary,
     format_snapshots_table,
@@ -68,6 +69,7 @@ DEFAULT_CDP_PORT = 9222
 DEFAULT_STUDIO_PORT = 8420
 REPO_ROOT = Path(__file__).resolve().parent
 PRESETS_DIR = REPO_ROOT / "presets"
+CUSTOM_PRESETS_DIR = REPO_ROOT / "custom_presets"
 ONTOLOGY_PATH = REPO_ROOT / "curator_data" / "subreddit_ontology.json"
 SNAPSHOTS_DIR = REPO_ROOT / ".curator_snapshots"
 
@@ -107,18 +109,37 @@ def resolve_manifest_path(
         raw = str(preset_arg).strip()
         if not raw or "/" in raw or "\\" in raw or ".." in raw:
             raise ValueError(f"Invalid preset name: {preset_arg!r}")
-        base_presets = PRESETS_DIR.resolve()
-        preset_file = (base_presets / f"{raw}.json").resolve()
-        if not preset_file.is_file():
-            preset_file = (base_presets / raw).resolve()
-        if not preset_file.is_relative_to(base_presets):
-            raise ValueError(f"Preset path escapes presets directory: {preset_arg!r}")
-        if not preset_file.is_file():
-            available = sorted(p.stem for p in PRESETS_DIR.glob("*.json"))
-            raise FileNotFoundError(
-                f"Preset '{preset_arg}' not found. Available presets: {', '.join(available)}"
+
+        def _try_dir(directory: Path) -> Path | None:
+            if not directory.is_dir():
+                return None
+            base_dir = directory.resolve()
+            candidate = (base_dir / f"{raw}.json").resolve()
+            if not candidate.is_file():
+                candidate = (base_dir / raw).resolve()
+            if not candidate.is_relative_to(base_dir):
+                raise ValueError(f"Preset path escapes presets directory: {preset_arg!r}")
+            return candidate if candidate.is_file() else None
+
+        # Built-in presets always take precedence over custom_presets
+        found = _try_dir(PRESETS_DIR) or _try_dir(CUSTOM_PRESETS_DIR)
+        if found is not None:
+            return found
+
+        available = sorted(p.stem for p in PRESETS_DIR.glob("*.json")) if PRESETS_DIR.is_dir() else []
+        custom_avail = (
+            sorted(
+                p.stem
+                for p in CUSTOM_PRESETS_DIR.glob("*.json")
+                if p.stem.lower() not in {a.lower() for a in available}
             )
-        return preset_file
+            if CUSTOM_PRESETS_DIR.is_dir()
+            else []
+        )
+        msg = f"Preset '{preset_arg}' not found. Available presets: {', '.join(available)}"
+        if custom_avail:
+            msg += f" | Custom presets: {', '.join(custom_avail)}"
+        raise FileNotFoundError(msg)
 
     if manifest_arg is not None:
         resolved = Path(manifest_arg).expanduser()
@@ -269,30 +290,48 @@ def discover_online_subreddits(
         return []
 
 
-def list_presets_metadata(presets_dir: Path = PRESETS_DIR) -> list[dict[str, Any]]:
-    """Load metadata for all built-in presets sorted by preset key."""
+def list_presets_metadata(
+    presets_dir: Path = PRESETS_DIR,
+    *,
+    include_custom: bool = False,
+    custom_presets_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Load metadata for built-in presets (and optionally custom_presets/) sorted by key."""
     items: list[dict[str, Any]] = []
-    if not presets_dir.is_dir():
-        return items
-    for path in sorted(presets_dir.glob("*.json")):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        items.append(
-            {
-                "id": path.stem,
-                "name": data.get("name", path.stem),
-                "description": data.get("description", ""),
-                "anchor_count": len(data.get("anchor_subreddits", [])),
-                "domain_priming_count": len(data.get("domain_priming_subreddits", [])),
-                "custom_feeds_count": len(data.get("custom_feeds", [])),
-                "golden_ratio_distribution": data.get("golden_ratio_distribution", {}),
-                "path": str(path),
-            }
-        )
+    seen_ids: set[str] = set()
+
+    def _scan(directory: Path, source: str) -> None:
+        if not directory.is_dir():
+            return
+        for path in sorted(directory.glob("*.json")):
+            key_low = path.stem.lower()
+            if key_low in seen_ids:
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            seen_ids.add(key_low)
+            items.append(
+                {
+                    "id": path.stem,
+                    "name": data.get("name", path.stem),
+                    "description": data.get("description", ""),
+                    "source": source,
+                    "anchor_count": len(data.get("anchor_subreddits", [])),
+                    "domain_priming_count": len(data.get("domain_priming_subreddits", [])),
+                    "custom_feeds_count": len(data.get("custom_feeds", [])),
+                    "golden_ratio_distribution": data.get("golden_ratio_distribution", {}),
+                    "path": str(path),
+                }
+            )
+
+    _scan(presets_dir, "builtin")
+    if include_custom:
+        cdir = custom_presets_dir if custom_presets_dir is not None else CUSTOM_PRESETS_DIR
+        _scan(cdir, "custom")
     return items
 
 
@@ -703,6 +742,11 @@ def _build_parser(*, agent_mode: bool = False) -> argparse.ArgumentParser:
         help="List available presets and exit (combine with --query to filter).",
     )
     grp_target.add_argument(
+        "--include-custom",
+        action="store_true",
+        help="Include custom_presets/*.json when listing presets with --list-presets.",
+    )
+    grp_target.add_argument(
         "--preset-info",
         type=str,
         default=None,
@@ -803,6 +847,11 @@ def _build_parser(*, agent_mode: bool = False) -> argparse.ArgumentParser:
         help="Run Diet Health audit on the selected or generated manifest.",
     )
     grp_sync.add_argument(
+        "--rebalance",
+        action="store_true",
+        help="Deterministically auto-rebalance the selected or generated manifest toward its target Golden Ratio.",
+    )
+    grp_sync.add_argument(
         "--audit-live",
         action="store_true",
         help="Fetch live Reddit subscriptions via CDP and run Diet Health audit.",
@@ -873,6 +922,12 @@ def _build_parser(*, agent_mode: bool = False) -> argparse.ArgumentParser:
         "--no-open-browser",
         action="store_true",
         help="Do not auto-open the Web Studio URL in your browser on startup.",
+    )
+    grp_runtime.add_argument(
+        "--completions",
+        choices=["bash", "zsh", "fish"],
+        default=None,
+        help="Output shell completion script for bash, zsh, or fish and exit.",
     )
     grp_runtime.add_argument(
         "--agent",
@@ -1386,6 +1441,8 @@ def _validate_manifest_payload(
 def _generate_or_mix_manifest(
     args: argparse.Namespace,
     ontology: OntologyRepository,
+    *,
+    write_output: bool = True,
 ) -> dict[str, Any]:
     """Fuse multi-source signals and/or convex preset mix into a v2 manifest."""
     ratio = parse_ratio(args.ratio)
@@ -1481,7 +1538,7 @@ def _generate_or_mix_manifest(
             online_candidates=online_candidates,
         )
 
-    if args.output is not None:
+    if write_output and args.output is not None:
         _write_manifest_file(args.output, manifest)
 
     return manifest
@@ -1502,8 +1559,154 @@ def _write_manifest_file(path: Path, manifest: dict[str, Any]) -> Path:
     return out_path
 
 
+def generate_shell_completions(shell: str) -> str:
+    """Generate a ready-to-use bash, zsh, or fish completion script for reddit-curator."""
+    sh = str(shell or "").strip().lower()
+    if sh not in ("bash", "zsh", "fish"):
+        raise ValueError(f"Unsupported shell {shell!r}; expected one of: bash, zsh, fish.")
+
+    parser = _build_parser()
+    subcommands = ["sync", "studio", "ui", "wizard", "doctor"]
+    flags: list[tuple[str, str]] = []
+    seen_flags: set[str] = set()
+    for action in parser._actions:
+        for opt in action.option_strings:
+            if opt.startswith("--") and opt not in seen_flags:
+                seen_flags.add(opt)
+                desc = (action.help or "").replace("'", "").replace('"', "").replace("\n", " ").strip()
+                flags.append((opt, desc))
+    flag_names = [f for f, _ in flags]
+    presets = [
+        p["id"]
+        for p in list_presets_metadata(PRESETS_DIR, include_custom=True)
+        if p.get("id")
+    ]
+    subcmd_str = " ".join(subcommands)
+    flags_str = " ".join(flag_names)
+    presets_str = " ".join(presets)
+
+    if sh == "bash":
+        return (
+            "# bash completion for reddit-curator\n"
+            "# Install: source <(reddit-curator --completions bash)\n"
+            "_reddit_curator_completions() {\n"
+            "    local cur prev words cword\n"
+            "    cur=\"${COMP_WORDS[COMP_CWORD]}\"\n"
+            "    prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n"
+            f"    local subcommands=\"{subcmd_str}\"\n"
+            f"    local flags=\"{flags_str}\"\n"
+            f"    local presets=\"{presets_str}\"\n"
+            "\n"
+            "    case \"$prev\" in\n"
+            "        --preset|--preset-info)\n"
+            "            COMPREPLY=( $(compgen -W \"$presets\" -- \"$cur\") )\n"
+            "            return 0\n"
+            "            ;;\n"
+            "        --completions)\n"
+            "            COMPREPLY=( $(compgen -W \"bash zsh fish\" -- \"$cur\") )\n"
+            "            return 0\n"
+            "            ;;\n"
+            "        --manifest|--output|--from-resume)\n"
+            "            COMPREPLY=( $(compgen -f -- \"$cur\") )\n"
+            "            return 0\n"
+            "            ;;\n"
+            "        --from-workspace)\n"
+            "            COMPREPLY=( $(compgen -d -- \"$cur\") )\n"
+            "            return 0\n"
+            "            ;;\n"
+            "    esac\n"
+            "\n"
+            "    if [[ \"$cur\" == -* ]]; then\n"
+            "        COMPREPLY=( $(compgen -W \"$flags\" -- \"$cur\") )\n"
+            "    elif [[ $COMP_CWORD -eq 1 ]]; then\n"
+            "        COMPREPLY=( $(compgen -W \"$subcommands $flags\" -- \"$cur\") )\n"
+            "    else\n"
+            "        COMPREPLY=( $(compgen -W \"$flags\" -- \"$cur\") )\n"
+            "    fi\n"
+            "}\n"
+            "complete -F _reddit_curator_completions reddit-curator reddit_curator.py\n"
+        )
+
+    if sh == "zsh":
+        zsh_flag_lines: list[str] = []
+        for opt, desc in flags:
+            safe_desc = desc.replace("[", "(").replace("]", ")").replace(":", " -")
+            if opt in ("--preset", "--preset-info"):
+                zsh_flag_lines.append(f"        '{opt}[{safe_desc}]:preset:($presets)' \\")
+            elif opt == "--completions":
+                zsh_flag_lines.append(f"        '{opt}[{safe_desc}]:shell:(bash zsh fish)' \\")
+            elif opt in ("--manifest", "--output", "--from-resume"):
+                zsh_flag_lines.append(f"        '{opt}[{safe_desc}]:file:_files' \\")
+            elif opt == "--from-workspace":
+                zsh_flag_lines.append(f"        '{opt}[{safe_desc}]:directory:_directories' \\")
+            else:
+                zsh_flag_lines.append(f"        '{opt}[{safe_desc}]' \\")
+        zsh_flags_block = "\n".join(zsh_flag_lines)
+        return (
+            "#compdef reddit-curator reddit_curator.py\n"
+            "# zsh completion for reddit-curator\n"
+            "# Install: reddit-curator --completions zsh > \"${fpath[1]}/_reddit-curator\"\n"
+            "_reddit_curator() {\n"
+            f"    local -a subcommands=({subcmd_str})\n"
+            f"    local -a presets=({presets_str})\n"
+            "    _arguments -s \\\n"
+            "        '1:command:->cmds' \\\n"
+            f"{zsh_flags_block}\n"
+            "        && return 0\n"
+            "\n"
+            "    if [[ $state == cmds ]]; then\n"
+            "        _describe 'command' subcommands\n"
+            "    fi\n"
+            "}\n"
+            "compdef _reddit_curator reddit-curator reddit_curator.py\n"
+        )
+
+    # fish
+    fish_lines = [
+        "# fish completion for reddit-curator",
+        "# Install: reddit-curator --completions fish > ~/.config/fish/completions/reddit-curator.fish",
+    ]
+    for cmd_name in ("reddit-curator", "reddit_curator.py"):
+        for sub in subcommands:
+            fish_lines.append(
+                f"complete -c {cmd_name} -f -n '__fish_use_subcommand' -a '{sub}'"
+            )
+        for opt, desc in flags:
+            long_name = opt.lstrip("-")
+            safe_desc = desc.replace("'", "")
+            if opt in ("--preset", "--preset-info"):
+                fish_lines.append(
+                    f"complete -c {cmd_name} -l '{long_name}' -x -a '{presets_str}' -d '{safe_desc}'"
+                )
+            elif opt == "--completions":
+                fish_lines.append(
+                    f"complete -c {cmd_name} -l '{long_name}' -x -a 'bash zsh fish' -d '{safe_desc}'"
+                )
+            elif opt in ("--manifest", "--output", "--from-resume"):
+                fish_lines.append(
+                    f"complete -c {cmd_name} -l '{long_name}' -r -F -d '{safe_desc}'"
+                )
+            elif opt == "--from-workspace":
+                fish_lines.append(
+                    f"complete -c {cmd_name} -l '{long_name}' -r -a '(__fish_complete_directories)' -d '{safe_desc}'"
+                )
+            else:
+                fish_lines.append(
+                    f"complete -c {cmd_name} -l '{long_name}' -d '{safe_desc}'"
+                )
+    return "\n".join(fish_lines) + "\n"
+
+
 def _dispatch(args: argparse.Namespace) -> int:
     """Dispatch CLI request according to offline-first v2.0 routing."""
+    if args.completions:
+        script = generate_shell_completions(args.completions)
+        if args.agent:
+            _emit_json({"shell": args.completions, "script": script})
+        else:
+            sys.stdout.write(script)
+        return 0
+
     validate_cdp_port(args.port)
     validate_studio_port(args.studio_port)
     parse_ratio(args.ratio)
@@ -1561,11 +1764,16 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
 
     if args.list_presets:
-        presets = _filter_presets_by_query(list_presets_metadata(PRESETS_DIR), args.query)
+        presets = _filter_presets_by_query(
+            list_presets_metadata(PRESETS_DIR, include_custom=bool(args.include_custom)),
+            args.query,
+        )
         if args.agent:
             payload: dict[str, Any] = {"presets": presets, "count": len(presets)}
             if args.query:
                 payload["query"] = args.query
+            if args.include_custom:
+                payload["include_custom"] = True
             _emit_json(payload)
         else:
             print(format_presets_table(presets))
@@ -1735,9 +1943,45 @@ def _dispatch(args: argparse.Namespace) -> int:
     )
     generated_manifest: Optional[dict[str, Any]] = None
     if has_generation:
-        generated_manifest = _generate_or_mix_manifest(args, ontology)
+        generated_manifest = _generate_or_mix_manifest(
+            args, ontology, write_output=not args.rebalance
+        )
 
     needs_live_or_dry = any([args.one_shot, args.verify, args.diff, args.dry_run])
+
+    if args.rebalance:
+        source_manifest_path: Optional[Path] = None
+        if generated_manifest is not None:
+            base_manifest = generated_manifest
+        else:
+            source_manifest_path = resolve_manifest_path(args.manifest, args.preset)
+            base_manifest = normalize_manifest(
+                _load_json_object(source_manifest_path, label="Manifest"), ontology
+            )
+        rebalance_ratio = parse_ratio(args.ratio) if args.ratio != "40,35,25" else None
+        rb_res = rebalance_manifest(
+            base_manifest,
+            ontology_records=ontology,
+            target_ratio=rebalance_ratio,
+        )
+        rebalanced_manifest = rb_res["manifest"]
+        out_written: Optional[Path] = None
+        if args.output is not None:
+            out_written = _write_manifest_file(args.output, rebalanced_manifest)
+        if not needs_live_or_dry:
+            if args.agent:
+                _emit_json(
+                    {
+                        "manifest_name": rebalanced_manifest.get("name"),
+                        "manifest_path": str(source_manifest_path) if source_manifest_path else None,
+                        "output_path": str(out_written) if out_written else None,
+                        **rb_res,
+                    }
+                )
+            else:
+                print(format_rebalance_summary(rb_res, saved_path=out_written))
+            return 0
+        generated_manifest = rebalanced_manifest
 
     # Pure offline generation/mixing or standalone offline manifest audit
     if has_generation and not needs_live_or_dry:
@@ -1760,7 +2004,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
 
     exported_manifest: Optional[dict[str, Any]] = None
-    if not has_generation and args.output is not None:
+    if not has_generation and not args.rebalance and args.output is not None:
         mpath = resolve_manifest_path(args.manifest, args.preset)
         raw = _load_json_object(mpath, label="Manifest")
         exported_manifest = normalize_manifest(raw, ontology)

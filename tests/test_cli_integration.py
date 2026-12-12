@@ -831,6 +831,153 @@ class TestOfflineCLIModes(unittest.TestCase):
             self.assertEqual(code_fail, 1)
             self.assertFalse(json.loads(out_fail)["success"])
 
+    def test_rebalance_flag_with_preset_manifest_mix_query_output_and_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            out_file = tmp / "rebalanced.json"
+
+            # 1. --preset --rebalance --output (agent JSON)
+            code, out_json, _ = self._run_cli(
+                ["--preset", "systems_engineering", "--rebalance", "--output", str(out_file), "--agent"]
+            )
+            self.assertEqual(code, 0)
+            payload = json.loads(out_json)
+            self.assertTrue(out_file.is_file())
+            self.assertEqual(payload["output_path"], str(out_file))
+            self.assertIn("before", payload)
+            self.assertIn("after", payload)
+            self.assertIn("changes", payload)
+            self.assertIn("improved", payload)
+            self.assertIn("score_delta", payload)
+            self.assertIn("drift_delta", payload)
+            self.assertGreaterEqual(
+                payload["after"]["composite_health_score"],
+                payload["before"]["composite_health_score"],
+            )
+            saved = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved["name"], payload["manifest"]["name"])
+
+            # 2. Human output format
+            code_h, out_h, _ = self._run_cli(["--preset", "systems_engineering", "--rebalance"])
+            self.assertEqual(code_h, 0)
+            self.assertIn("Auto-Rebalance Report:", out_h)
+            self.assertIn("Composite Health", out_h)
+            self.assertIn("Golden Ratio Drift", out_h)
+
+            # 3. --manifest --rebalance
+            code_m, out_m, _ = self._run_cli(
+                ["--manifest", str(reddit_curator.REPO_ROOT / "manifest.example.json"), "--rebalance", "--agent"]
+            )
+            self.assertEqual(code_m, 0)
+            self.assertIn("manifest", json.loads(out_m))
+
+            # 4. --mix --rebalance & --query --rebalance
+            code_mix, out_mix, _ = self._run_cli(
+                ["--mix", "systems_engineering:0.6,rust_and_compilers:0.4", "--rebalance", "--agent"]
+            )
+            self.assertEqual(code_mix, 0)
+            self.assertIn("after", json.loads(out_mix))
+
+            code_q, out_q, _ = self._run_cli(["--query", "rust ebpf linux", "--rebalance", "--agent"])
+            self.assertEqual(code_q, 0)
+            self.assertIn("after", json.loads(out_q))
+
+            # 5. --rebalance --dry-run offline preview
+            closed_port = _find_closed_port()
+            code_dr, out_dr, _ = self._run_cli(
+                ["--preset", "systems_engineering", "--rebalance", "--dry-run", "--port", str(closed_port), "--agent"]
+            )
+            self.assertEqual(code_dr, 0)
+            dr_payload = json.loads(out_dr)
+            self.assertEqual(dr_payload["mode"], "offline_dry_run")
+
+    def test_custom_presets_discovery_precedence_and_fallback(self) -> None:
+        # Built-in + custom via --list-presets --include-custom
+        code_a, out_a, _ = self._run_cli(["--list-presets", "--include-custom", "--agent"])
+        self.assertEqual(code_a, 0)
+        payload = json.loads(out_a)
+        self.assertTrue(payload["include_custom"])
+        self.assertGreater(payload["count"], 17)
+        sources = {p["source"] for p in payload["presets"]}
+        self.assertEqual(sources, {"builtin", "custom"})
+
+        code_h, out_h, _ = self._run_cli(["--list-presets", "--include-custom"])
+        self.assertEqual(code_h, 0)
+        self.assertIn("[custom]", out_h)
+
+        # Fallback resolution for --preset and --preset-info with built-in precedence on collision
+        with tempfile.TemporaryDirectory() as tmpdir:
+            custom_dir = Path(tmpdir) / "custom_presets"
+            custom_dir.mkdir()
+            # Colliding key should lose to built-in
+            (custom_dir / "systems_engineering.json").write_text(
+                json.dumps({"name": "SHADOWED CUSTOM", "anchor_subreddits": ["unixporn"]}),
+                encoding="utf-8",
+            )
+            # Unique custom key should resolve cleanly
+            (custom_dir / "my_unique_pack.json").write_text(
+                json.dumps(
+                    {
+                        "name": "My Unique Pack",
+                        "anchor_subreddits": [{"name": "unixporn"}],
+                        "domain_priming_subreddits": [{"name": "rust"}],
+                        "custom_feeds": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.object(reddit_curator, "CUSTOM_PRESETS_DIR", custom_dir):
+                # Built-in precedence
+                resolved_builtin = reddit_curator.resolve_manifest_path(preset_arg="systems_engineering")
+                self.assertEqual(resolved_builtin.parent, reddit_curator.PRESETS_DIR.resolve())
+
+                # Custom fallback via --preset-info and --preset --audit
+                code_info, out_info, _ = self._run_cli(["--preset-info", "my_unique_pack", "--agent"])
+                self.assertEqual(code_info, 0)
+                self.assertEqual(json.loads(out_info)["manifest"]["name"], "My Unique Pack")
+
+                code_aud, out_aud, _ = self._run_cli(["--preset", "my_unique_pack", "--audit", "--agent"])
+                self.assertEqual(code_aud, 0)
+                self.assertEqual(json.loads(out_aud)["manifest_name"], "My Unique Pack")
+
+                # Listing deduplicates colliding key in favor of built-in
+                listed = reddit_curator.list_presets_metadata(include_custom=True, custom_presets_dir=custom_dir)
+                sys_matches = [p for p in listed if p["id"] == "systems_engineering"]
+                self.assertEqual(len(sys_matches), 1)
+                self.assertEqual(sys_matches[0]["source"], "builtin")
+                custom_matches = [p for p in listed if p["id"] == "my_unique_pack"]
+                self.assertEqual(len(custom_matches), 1)
+                self.assertEqual(custom_matches[0]["source"], "custom")
+
+    def test_shell_completions_bash_zsh_fish_and_agent(self) -> None:
+        import subprocess
+
+        for shell in ("bash", "zsh", "fish"):
+            code, out, err = self._run_cli(["--completions", shell])
+            self.assertEqual(code, 0)
+            self.assertEqual(err, "")
+            self.assertIn("reddit-curator", out)
+            if shell == "fish":
+                self.assertIn("-l 'rebalance'", out)
+                self.assertIn("-l 'include-custom'", out)
+                self.assertIn("-l 'completions'", out)
+            else:
+                self.assertIn("--rebalance", out)
+                self.assertIn("--include-custom", out)
+                self.assertIn("--completions", out)
+            self.assertIn("systems_engineering", out)
+            self.assertIn("doctor", out)
+
+            if shell == "bash":
+                proc = subprocess.run(["bash", "-n"], input=out, text=True, capture_output=True)
+                self.assertEqual(proc.returncode, 0, f"bash syntax error: {proc.stderr}")
+
+        code_a, out_a, _ = self._run_cli(["--completions", "zsh", "--agent"])
+        self.assertEqual(code_a, 0)
+        payload = json.loads(out_a)
+        self.assertEqual(payload["shell"], "zsh")
+        self.assertIn("#compdef reddit-curator", payload["script"])
+
 
 class TestMockedCDPEndToEnd(unittest.TestCase):
     """End-to-end mocked CDP + Reddit OAuth tests covering sync, diff, audit-live, snapshot, rollback, verify."""

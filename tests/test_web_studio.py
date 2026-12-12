@@ -467,13 +467,20 @@ class TestWebStudioServer(unittest.TestCase):
     def test_presets_list_and_detail(self) -> None:
         status, _, raw = self._request("GET", "/api/presets")
         self.assertEqual(status, 200)
-        presets = json.loads(raw.decode("utf-8"))["presets"]
-        self.assertEqual(len(presets), 17)
+        parsed = json.loads(raw.decode("utf-8"))
+        presets = parsed["presets"]
+        builtin = [p for p in presets if p.get("source") == "builtin"]
+        custom = [p for p in presets if p.get("source") == "custom"]
+        self.assertEqual(len(builtin), 17)
+        self.assertEqual(len(custom), 7)
+        self.assertEqual(parsed["builtin_count"], 17)
+        self.assertEqual(parsed["custom_count"], 7)
 
         status_one, _, raw_one = self._request("GET", "/api/presets/systems_engineering")
         self.assertEqual(status_one, 200)
         detail = json.loads(raw_one.decode("utf-8"))
         self.assertEqual(detail["name"], "Systems Engineering & Infrastructure")
+        self.assertEqual(detail["source"], "builtin")
         self.assertGreaterEqual(len(detail["domain_priming_subreddits"]), 10)
 
         status_missing, _, _ = self._request("GET", "/api/presets/nonexistent_preset_xyz")
@@ -744,10 +751,15 @@ class TestWebStudioServer(unittest.TestCase):
         self.assertFalse(status["authenticated"])
         self.assertEqual(status["ontology_subreddit_count"], 292)
         self.assertEqual(status["presets_count"], 17)
+        self.assertEqual(status["custom_presets_count"], 7)
+        self.assertEqual(status["total_presets_count"], 24)
         presets = real_backend.list_presets()
-        self.assertEqual(len(presets), 17)
+        self.assertEqual(len(presets), 24)
+        self.assertEqual(len(real_backend.list_presets(source="builtin")), 17)
+        self.assertEqual(len(real_backend.list_presets(source="custom")), 7)
         loaded = real_backend.get_preset("linux_ricing_opensource")
         self.assertEqual(loaded["preset_id"], "linux_ricing_opensource")
+        self.assertEqual(loaded["source"], "builtin")
         self.assertIn("anchor_subreddits", loaded)
 
         example_raw = json.loads((REPO_ROOT / "manifest.example.json").read_text(encoding="utf-8"))
@@ -1395,7 +1407,8 @@ class TestWebStudioHardeningAndBackend(unittest.TestCase):
             # Trailing slash on API routes works seamlessly
             st_slash, body_slash = self._http_json(port, "GET", "/api/presets/", csrf)
             self.assertEqual(st_slash, 200)
-            self.assertEqual(len(body_slash["presets"]), 17)
+            self.assertEqual(body_slash["builtin_count"], 17)
+            self.assertEqual(body_slash["custom_count"], 7)
 
             # NaN in JSON body rejected cleanly -> 400 INVALID_JSON
             st_nan, body_nan = self._http_json(
@@ -1501,7 +1514,11 @@ class TestWebStudioHardeningAndBackend(unittest.TestCase):
             (pdir / "corrupt_one.json").write_text("{broken json", encoding="utf-8")
             (pdir / "list_not_dict.json").write_text("[1, 2, 3]", encoding="utf-8")
 
-            backend = DefaultStudioBackend(project_root=REPO_ROOT, presets_dir=pdir)
+            backend = DefaultStudioBackend(
+                project_root=REPO_ROOT,
+                presets_dir=pdir,
+                custom_presets_dir=Path(tmpdir) / "empty_custom_presets",
+            )
             server, _ = self._start_server(backend)
             try:
                 port = server.server_port
@@ -1953,6 +1970,330 @@ class TestWebStudioHardeningAndBackend(unittest.TestCase):
                 self.assertIsNotNone(body_sync["sync"]["snapshot_id"])
                 self.assertTrue(body_sync["sync"]["has_failures"])
                 self.assertTrue(any("Following feed" in w for w in body_sync["sync"]["warnings"]))
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_doctor_endpoint_statuses_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            backend = DefaultStudioBackend(project_root=REPO_ROOT, snapshots_dir=Path(tmpdir))
+            server, _ = self._start_server(backend)
+            try:
+                port = server.server_port
+                csrf = server.csrf_token
+
+                # Offline CDP -> offline_ready
+                with patch.object(backend, "_probe_cdp_passive", return_value=(False, False, None)):
+                    st_off, doc_off = self._http_json(port, "GET", "/api/doctor", csrf)
+                self.assertEqual(st_off, 200)
+                self.assertTrue(doc_off["ok"])
+                self.assertEqual(doc_off["status"], "offline_ready")
+                self.assertTrue(doc_off["core_ok"])
+                self.assertFalse(doc_off["live_sync_ready"])
+                check_ids = {c["id"] for c in doc_off["checks"]}
+                self.assertEqual(
+                    check_ids,
+                    {
+                        "python",
+                        "dependencies",
+                        "ontology",
+                        "presets",
+                        "browsers",
+                        "cdp",
+                        "reddit_auth",
+                        "pdf_extractors",
+                        "snapshots_dir",
+                    },
+                )
+                self.assertGreaterEqual(len(doc_off["hints"]), 1)
+
+                # Connected + authenticated CDP -> ready
+                with patch.object(backend, "_probe_cdp_passive", return_value=(True, True, "tester")):
+                    st_ready, doc_ready = self._http_json(port, "GET", "/api/doctor?cdp_port=9333", csrf)
+                self.assertEqual(st_ready, 200)
+                self.assertEqual(doc_ready["status"], "ready")
+                self.assertTrue(doc_ready["live_sync_ready"])
+                self.assertEqual(doc_ready["cdp_port"], 9333)
+
+                # Invalid cdp_port -> 400 INVALID_CDP_PORT
+                st_bad, body_bad = self._http_json(port, "GET", "/api/doctor?cdp_port=80", csrf)
+                self.assertEqual(st_bad, 400)
+                self.assertEqual(body_bad["code"], "INVALID_CDP_PORT")
+
+                # POST /api/doctor -> 405 METHOD_NOT_ALLOWED
+                st_405, body_405 = self._http_json(port, "POST", "/api/doctor", csrf, raw_body=b"{}")
+                self.assertEqual(st_405, 405)
+                self.assertEqual(body_405["code"], "METHOD_NOT_ALLOWED")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            # Corrupt ontology -> status == "error"
+            bad_ont = Path(tmpdir) / "corrupt_ontology.json"
+            bad_ont.write_text("{broken", encoding="utf-8")
+            bad_backend = DefaultStudioBackend(
+                project_root=REPO_ROOT, ontology_path=bad_ont, snapshots_dir=Path(tmpdir)
+            )
+            with patch.object(bad_backend, "_probe_cdp_passive", return_value=(False, False, None)):
+                doc_err = bad_backend.get_doctor()
+            self.assertEqual(doc_err["status"], "error")
+            self.assertFalse(doc_err["core_ok"])
+            ont_check = next(c for c in doc_err["checks"] if c["id"] == "ontology")
+            self.assertEqual(ont_check["status"], "error")
+
+    def test_rebalance_endpoint_success_and_validation(self) -> None:
+        real_backend = DefaultStudioBackend(project_root=REPO_ROOT)
+        server, _ = self._start_server(real_backend)
+        try:
+            port = server.server_port
+            csrf = server.csrf_token
+
+            skewed_manifest = {
+                "name": "Skewed Test Diet",
+                "anchor_subreddits": ["r/unixporn"],
+                "domain_priming_subreddits": ["r/rust", "r/linux", "r/cpp"],
+                "custom_feeds": [],
+            }
+            st_ok, body_ok = self._http_json(
+                port,
+                "POST",
+                "/api/rebalance",
+                csrf,
+                raw_body=json.dumps({"manifest": skewed_manifest, "target_ratio": [40, 35, 25], "max_swaps": 4}).encode(
+                    "utf-8"
+                ),
+            )
+            self.assertEqual(st_ok, 200, body_ok)
+            self.assertTrue(body_ok["ok"])
+            self.assertIn("manifest", body_ok)
+            self.assertIn("before", body_ok)
+            self.assertIn("after", body_ok)
+            self.assertIsInstance(body_ok["changes"], list)
+            self.assertIsInstance(body_ok["improved"], bool)
+            self.assertIsInstance(body_ok["score_delta"], float)
+            self.assertIsInstance(body_ok["drift_delta"], float)
+            self.assertIsInstance(body_ok["warnings"], list)
+
+            # Invalid max_swaps -> 400 INVALID_PARAMETER
+            for bad_swaps in (-1, 21, True, "four", 2.5):
+                st_sw, body_sw = self._http_json(
+                    port,
+                    "POST",
+                    "/api/rebalance",
+                    csrf,
+                    raw_body=json.dumps({"manifest": skewed_manifest, "max_swaps": bad_swaps}).encode("utf-8"),
+                )
+                self.assertEqual(st_sw, 400, f"Expected 400 for max_swaps={bad_swaps!r}")
+                self.assertEqual(body_sw["code"], "INVALID_PARAMETER")
+
+            # Missing manifest -> 400 INVALID_MANIFEST
+            st_mm, body_mm = self._http_json(
+                port, "POST", "/api/rebalance", csrf, raw_body=json.dumps({"max_swaps": 2}).encode("utf-8")
+            )
+            self.assertEqual(st_mm, 400)
+            self.assertEqual(body_mm["code"], "INVALID_MANIFEST")
+
+            # GET /api/rebalance -> 405, missing CSRF -> 403
+            st_get, body_get = self._http_json(port, "GET", "/api/rebalance", csrf)
+            self.assertEqual(st_get, 405)
+            self.assertEqual(body_get["code"], "METHOD_NOT_ALLOWED")
+
+            st_csrf, body_csrf = self._http_json(
+                port,
+                "POST",
+                "/api/rebalance",
+                "",
+                raw_body=json.dumps({"manifest": skewed_manifest}).encode("utf-8"),
+            )
+            self.assertEqual(st_csrf, 403)
+            self.assertEqual(body_csrf["code"], "INVALID_CSRF")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_custom_presets_discovery_and_builtin_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            builtin_dir = Path(tmpdir) / "presets"
+            custom_dir = Path(tmpdir) / "custom_presets"
+            builtin_dir.mkdir()
+            custom_dir.mkdir()
+
+            sys_preset = json.loads((REPO_ROOT / "presets" / "systems_engineering.json").read_text(encoding="utf-8"))
+            (builtin_dir / "systems_engineering.json").write_text(json.dumps(sys_preset), encoding="utf-8")
+
+            # Collision file with same key in custom_presets/ must NOT override built-in
+            colliding = dict(sys_preset)
+            colliding["name"] = "SHADOWED CUSTOM"
+            (custom_dir / "systems_engineering.json").write_text(json.dumps(colliding), encoding="utf-8")
+
+            # Distinct custom preset
+            distinct_custom = {
+                "name": "My Weekend Craft",
+                "description": "Custom woodworking and photography diet",
+                "anchor_subreddits": [{"name": "unixporn", "category": "aesthetic_leisure"}],
+                "domain_priming_subreddits": [{"name": "rust", "category": "domain_priming"}],
+                "custom_feeds": [],
+            }
+            (custom_dir / "weekend_craft.json").write_text(json.dumps(distinct_custom), encoding="utf-8")
+
+            backend = DefaultStudioBackend(
+                project_root=REPO_ROOT, presets_dir=builtin_dir, custom_presets_dir=custom_dir
+            )
+            server, _ = self._start_server(backend)
+            try:
+                port = server.server_port
+                csrf = server.csrf_token
+
+                st_all, body_all = self._http_json(port, "GET", "/api/presets", csrf)
+                self.assertEqual(st_all, 200)
+                self.assertEqual(body_all["builtin_count"], 1)
+                self.assertEqual(body_all["custom_count"], 1)
+                by_id = {p["id"]: p for p in body_all["presets"]}
+                self.assertEqual(by_id["systems_engineering"]["source"], "builtin")
+                self.assertEqual(by_id["systems_engineering"]["name"], "Systems Engineering & Infrastructure")
+                self.assertEqual(by_id["weekend_craft"]["source"], "custom")
+
+                # Filter query param ?source=builtin / ?source=custom / invalid
+                st_b, body_b = self._http_json(port, "GET", "/api/presets?source=builtin", csrf)
+                self.assertEqual(st_b, 200)
+                self.assertEqual([p["id"] for p in body_b["presets"]], ["systems_engineering"])
+
+                st_c, body_c = self._http_json(port, "GET", "/api/presets?source=custom", csrf)
+                self.assertEqual(st_c, 200)
+                self.assertEqual([p["id"] for p in body_c["presets"]], ["weekend_craft"])
+
+                st_bad, body_bad = self._http_json(port, "GET", "/api/presets?source=invalid", csrf)
+                self.assertEqual(st_bad, 400)
+                self.assertEqual(body_bad["code"], "INVALID_PARAMETER")
+
+                # Detail respects built-in precedence and loads custom presets
+                st_det_b, det_b = self._http_json(port, "GET", "/api/presets/systems_engineering", csrf)
+                self.assertEqual(st_det_b, 200)
+                self.assertEqual(det_b["source"], "builtin")
+                self.assertEqual(det_b["name"], "Systems Engineering & Infrastructure")
+
+                st_det_c, det_c = self._http_json(port, "GET", "/api/presets/weekend_craft", csrf)
+                self.assertEqual(st_det_c, 200)
+                self.assertEqual(det_c["source"], "custom")
+                self.assertEqual(det_c["name"], "My Weekend Craft")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_save_custom_preset_atomic_validation_and_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            custom_dir = Path(tmpdir) / "custom_presets"
+            backend = DefaultStudioBackend(project_root=REPO_ROOT, custom_presets_dir=custom_dir)
+            server, _ = self._start_server(backend)
+            try:
+                port = server.server_port
+                csrf = server.csrf_token
+
+                sample_manifest = {
+                    "name": "My Saved Diet",
+                    "description": "Custom diet saved via Studio API",
+                    "anchor_subreddits": ["r/unixporn", "r/AskScience"],
+                    "domain_priming_subreddits": ["r/rust", "r/linux"],
+                    "custom_feeds": [{"feed_name": "kernel_dev", "subreddits": ["r/kernel", "r/ebpf"]}],
+                }
+
+                # Save new custom preset -> 200
+                st_save, body_save = self._http_json(
+                    port,
+                    "POST",
+                    "/api/presets/save",
+                    csrf,
+                    raw_body=json.dumps({"key": "my_saved_diet", "manifest": sample_manifest}).encode("utf-8"),
+                )
+                self.assertEqual(st_save, 200, body_save)
+                self.assertTrue(body_save["ok"])
+                self.assertEqual(body_save["key"], "my_saved_diet")
+                self.assertEqual(body_save["source"], "custom")
+                self.assertFalse(body_save["overwritten"])
+                self.assertTrue((custom_dir / "my_saved_diet.json").is_file())
+
+                # Immediately discoverable via GET /api/presets/<key>
+                st_get, body_get = self._http_json(port, "GET", "/api/presets/my_saved_diet", csrf)
+                self.assertEqual(st_get, 200)
+                self.assertEqual(body_get["source"], "custom")
+                self.assertEqual(body_get["name"], "My Saved Diet")
+
+                # Duplicate save without overwrite -> 409 PRESET_EXISTS
+                st_dup, body_dup = self._http_json(
+                    port,
+                    "POST",
+                    "/api/presets/save",
+                    csrf,
+                    raw_body=json.dumps({"key": "my_saved_diet", "manifest": sample_manifest}).encode("utf-8"),
+                )
+                self.assertEqual(st_dup, 409)
+                self.assertEqual(body_dup["code"], "PRESET_EXISTS")
+
+                # Overwrite with overwrite=True -> 200 overwritten=True
+                updated = dict(sample_manifest, name="My Saved Diet v2")
+                st_ov, body_ov = self._http_json(
+                    port,
+                    "POST",
+                    "/api/presets/save",
+                    csrf,
+                    raw_body=json.dumps(
+                        {"key": "my_saved_diet", "manifest": updated, "overwrite": True}
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st_ov, 200)
+                self.assertTrue(body_ov["overwritten"])
+
+                # Refuses built-in key overwrite even with overwrite=True -> 409 BUILTIN_PRESET_IMMUTABLE
+                st_bi, body_bi = self._http_json(
+                    port,
+                    "POST",
+                    "/api/presets/save",
+                    csrf,
+                    raw_body=json.dumps(
+                        {"key": "systems_engineering", "manifest": sample_manifest, "overwrite": True}
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st_bi, 409)
+                self.assertEqual(body_bi["code"], "BUILTIN_PRESET_IMMUTABLE")
+
+                # Rejects invalid/reserved keys -> 400 INVALID_PRESET_KEY
+                for bad_key in ("", "a", "BadCase", "../escape", "save", "-leading", "a" * 55, 123):
+                    st_bk, body_bk = self._http_json(
+                        port,
+                        "POST",
+                        "/api/presets/save",
+                        csrf,
+                        raw_body=json.dumps({"key": bad_key, "manifest": sample_manifest}).encode("utf-8"),
+                    )
+                    self.assertEqual(st_bk, 400, f"Expected 400 for key={bad_key!r}: {body_bk}")
+                    self.assertEqual(body_bk["code"], "INVALID_PRESET_KEY")
+
+                # Rejects invalid manifest -> 400 INVALID_MANIFEST
+                st_bm, body_bm = self._http_json(
+                    port,
+                    "POST",
+                    "/api/presets/save",
+                    csrf,
+                    raw_body=json.dumps({"key": "valid_slug", "manifest": {"name": "Empty"}}).encode("utf-8"),
+                )
+                self.assertEqual(st_bm, 400)
+                self.assertEqual(body_bm["code"], "INVALID_MANIFEST")
+
+                # GET /api/presets/save -> 405 METHOD_NOT_ALLOWED (never treated as preset lookup)
+                st_405, body_405 = self._http_json(port, "GET", "/api/presets/save", csrf)
+                self.assertEqual(st_405, 405)
+                self.assertEqual(body_405["code"], "METHOD_NOT_ALLOWED")
+
+                # Missing CSRF -> 403 INVALID_CSRF
+                st_csrf, body_csrf = self._http_json(
+                    port,
+                    "POST",
+                    "/api/presets/save",
+                    "",
+                    raw_body=json.dumps({"key": "another_diet", "manifest": sample_manifest}).encode("utf-8"),
+                )
+                self.assertEqual(st_csrf, 403)
+                self.assertEqual(body_csrf["code"], "INVALID_CSRF")
             finally:
                 server.shutdown()
                 server.server_close()

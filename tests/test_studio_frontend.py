@@ -976,12 +976,21 @@ class TestStudioFrontend(unittest.TestCase):
             h.flushTimers();
             assert.equal(h.revokedUrls.length, 1);
 
-            // Keyboard shortcuts guarded against modifiers & About open; ArrowRight navigates tabs
+            // Keyboard shortcuts guarded against modifiers & modals; ? opens Shortcuts modal; / focuses search; ArrowRight navigates tabs
             h.document.getElementById("btn-mode-advanced").click();
             h.document.dispatchEvent({ type: "keydown", key: "2", ctrlKey: true });
             assert.ok(h.document.getElementById("view-lab").classList.contains("active"), "Ctrl+2 must not switch tab");
 
             h.document.dispatchEvent({ type: "keydown", key: "?" });
+            await flushMicrotasks();
+            const shortcutsModal = h.document.getElementById("studio-shortcuts-modal");
+            assert.ok(!shortcutsModal.classList.contains("hidden"), "? must open Keyboard Shortcuts modal");
+            h.document.dispatchEvent({ type: "keydown", key: "2" });
+            assert.ok(h.document.getElementById("view-lab").classList.contains("active"), "Number keys must not switch tabs while Shortcuts modal is open");
+            h.document.dispatchEvent({ type: "keydown", key: "Escape" });
+            assert.ok(shortcutsModal.classList.contains("hidden"), "Escape must close Shortcuts modal");
+
+            h.document.getElementById("btn-about").click();
             await flushMicrotasks();
             assert.ok(h.document.body.classList.contains("about-open"));
             h.document.dispatchEvent({ type: "keydown", key: "2" });
@@ -992,6 +1001,9 @@ class TestStudioFrontend(unittest.TestCase):
             const tab1 = h.document.getElementById("tab-lab");
             tab1.dispatchEvent({ type: "keydown", key: "ArrowRight" });
             assert.ok(h.document.getElementById("view-inspector").classList.contains("active"));
+
+            h.document.dispatchEvent({ type: "keydown", key: "/" });
+            assert.equal(h.document.activeElement, h.document.getElementById("inspector-search"), "/ must focus active view search input");
             """
         )
 
@@ -1424,6 +1436,297 @@ class TestStudioFrontend(unittest.TestCase):
             h.document.getElementById("btn-inspector-add-sub").click();
             assert.equal(addInput.value, "bad sub!!", "Invalid subreddit input must not be wiped");
             assert.ok(!h.document.getElementById("inspector-editor-feedback").classList.contains("hidden"));
+            """
+        )
+
+    def test_doctor_drawer_and_connection_pill_diagnostics(self) -> None:
+        self._run_node_scenario(
+            r"""
+            let doctorCalls = 0;
+            let launchCalls = 0;
+            const h = createStudioHarness(async (path) => {
+              if (path.startsWith("/api/status")) {
+                return { body: { ok: true, csrf_token: "tok", cdp_port: 9222, cdp_connected: false, authenticated: false, browsers: [{ browser_id: "chromium", name: "Chromium" }] } };
+              }
+              if (path.startsWith("/api/doctor")) {
+                doctorCalls += 1;
+                return {
+                  body: {
+                    ok: true,
+                    status: launchCalls > 0 ? "ready" : "offline_ready",
+                    core_ok: true,
+                    live_sync_ready: launchCalls > 0,
+                    cdp_port: 9222,
+                    checks: [
+                      { id: "ontology", label: "Subreddit Ontology", status: "ok", detail: "292 subreddits loaded", hint: "" },
+                      { id: "cdp", label: "Browser CDP Port", status: launchCalls > 0 ? "ok" : "warn", detail: launchCalls > 0 ? "CDP reachable on 9222" : "Port 9222 closed", hint: launchCalls > 0 ? "" : "Launch browser first" },
+                    ],
+                    hints: launchCalls > 0 ? [] : ["Offline dry-run works now; launch browser for live sync."],
+                  },
+                };
+              }
+              if (path === "/api/launch-browser") {
+                launchCalls += 1;
+                return { body: { launch: { launched: true, port: 9222 } } };
+              }
+              if (path === "/api/presets") return { body: { presets: [] } };
+              if (path === "/api/snapshots") return { body: { snapshots: [] } };
+              return { body: {} };
+            });
+
+            await h.boot();
+            const drawer = h.document.getElementById("studio-doctor-modal");
+            assert.ok(drawer.classList.contains("hidden"));
+
+            // Clicking topbar Reddit status pill opens Doctor drawer & fetches /api/doctor
+            h.document.getElementById("pill-auth").click();
+            await flushMicrotasks();
+            assert.ok(!drawer.classList.contains("hidden"));
+            assert.equal(doctorCalls, 1);
+            assert.equal(h.document.getElementById("doctor-status-badge").textContent, "Offline Ready");
+            assert.ok(h.document.getElementById("doctor-checks-list").textContent.includes("292 subreddits loaded"));
+            assert.ok(h.document.getElementById("doctor-hints-box").textContent.includes("Offline dry-run works"));
+
+            // Launch Browser from drawer calls /api/launch-browser and re-runs diagnostics -> Ready
+            h.document.getElementById("btn-doctor-launch").click();
+            await flushMicrotasks();
+            assert.equal(launchCalls, 1);
+            assert.equal(doctorCalls, 2);
+            assert.equal(h.document.getElementById("doctor-status-badge").textContent, "Ready");
+
+            // Escape closes drawer
+            h.document.dispatchEvent({ type: "keydown", key: "Escape" });
+            assert.ok(drawer.classList.contains("hidden"));
+            """
+        )
+
+    def test_auto_rebalance_undo_redo_dirty_and_save_custom_preset(self) -> None:
+        self._run_node_scenario(
+            r"""
+            const savedPresets = [];
+            let presetsList = [
+              { id: "systems_engineering", name: "Systems Engineering", source: "builtin", description: "", anchor_count: 1, domain_priming_count: 1, custom_feeds_count: 0, golden_ratio_distribution: {}, preview_subreddits: ["unixporn", "rust"] },
+            ];
+            const h = createStudioHarness(async (path, opts) => {
+              if (path.startsWith("/api/status")) return { body: { ok: true, csrf_token: "tok", cdp_port: 9222, browsers: [] } };
+              if (path === "/api/presets") return { body: { presets: presetsList } };
+              if (path === "/api/presets/systems_engineering") {
+                return {
+                  body: {
+                    name: "Systems Engineering",
+                    preset_id: "systems_engineering",
+                    source: "builtin",
+                    anchor_subreddits: [{ name: "unixporn", category: "aesthetic_leisure" }],
+                    domain_priming_subreddits: [{ name: "rust", category: "domain_priming" }],
+                    custom_feeds: [],
+                  },
+                };
+              }
+              if (path === "/api/audit") {
+                return {
+                  body: {
+                    audit: {
+                      composite_health_score: 79.0,
+                      golden_ratio_tvd_drift: 0.14,
+                      actual_velocity_distribution_pct: { aesthetic_leisure: 54, cognitive_curiosity: 21, domain_priming: 25 },
+                      target_distribution_pct: { aesthetic_leisure: 40, cognitive_curiosity: 35, domain_priming: 25 },
+                      per_subreddit_shares: [],
+                      recommendations: [],
+                    },
+                  },
+                };
+              }
+              if (path === "/api/rebalance") {
+                return {
+                  body: {
+                    ok: true,
+                    improved: true,
+                    score_delta: 11.5,
+                    drift_delta: -0.095,
+                    before: { composite_health_score: 79.0, golden_ratio_tvd_drift: 0.14 },
+                    after: {
+                      composite_health_score: 90.5,
+                      golden_ratio_tvd_drift: 0.045,
+                      actual_velocity_distribution_pct: { aesthetic_leisure: 41, cognitive_curiosity: 34, domain_priming: 25 },
+                      target_distribution_pct: { aesthetic_leisure: 40, cognitive_curiosity: 35, domain_priming: 25 },
+                      per_subreddit_shares: [],
+                      recommendations: [],
+                    },
+                    changes: [{ action: "add", removed: null, added: "AskScience", category: "cognitive_curiosity", reason: "Boost curiosity pillar" }],
+                    warnings: [],
+                    manifest: {
+                      name: "Systems Engineering",
+                      anchor_subreddits: [
+                        { name: "unixporn", category: "aesthetic_leisure" },
+                        { name: "AskScience", category: "cognitive_curiosity" },
+                      ],
+                      domain_priming_subreddits: [{ name: "rust", category: "domain_priming" }],
+                      custom_feeds: [],
+                    },
+                  },
+                };
+              }
+              if (path === "/api/presets/save") {
+                const body = JSON.parse(opts.body);
+                if (!body.overwrite) {
+                  return { status: 409, body: { ok: false, error: "Custom preset already exists.", code: "PRESET_EXISTS", hint: "Enable overwrite to replace it." } };
+                }
+                savedPresets.push(body);
+                presetsList = [
+                  ...presetsList,
+                  { id: body.key, name: body.manifest.name, source: "custom", description: "", anchor_count: 2, domain_priming_count: 1, custom_feeds_count: 0, golden_ratio_distribution: {}, preview_subreddits: ["AskScience", "rust"] },
+                ];
+                return { body: { ok: true, key: body.key, source: "custom", overwritten: true, manifest: body.manifest } };
+              }
+              if (path === "/api/snapshots") return { body: { snapshots: [] } };
+              return { body: {} };
+            });
+
+            await h.boot();
+            h.document.getElementById("easy-preset-grid").querySelector(".easy-preset-card").click();
+            await flushMicrotasks();
+
+            // Clean initially
+            assert.ok(h.document.getElementById("inspector-dirty-badge").classList.contains("hidden"));
+            assert.equal(h.document.getElementById("btn-inspector-undo").disabled, true);
+
+            // Auto-Rebalance in Analytics shows before->after delta and Apply button
+            h.document.getElementById("btn-rebalance-analytics").click();
+            await flushMicrotasks();
+            const rebBox = h.document.getElementById("analytics-rebalance-box");
+            assert.ok(!rebBox.classList.contains("hidden"));
+            assert.ok(rebBox.textContent.includes("79.0 → 90.5"));
+            assert.ok(rebBox.textContent.includes("+ r/AskScience"));
+
+            // Applying rebalanced diet updates manifest, marks dirty, enables Undo
+            const applyBtn = rebBox.querySelectorAll("button").find((b) => b.textContent.includes("Apply Rebalanced Diet"));
+            applyBtn.click();
+            await flushMicrotasks();
+            assert.ok(h.document.getElementById("inspector-cards").textContent.includes("r/AskScience"));
+            assert.ok(!h.document.getElementById("inspector-dirty-badge").classList.contains("hidden"));
+            assert.equal(h.document.getElementById("btn-inspector-undo").disabled, false);
+
+            // Ctrl+Z undoes rebalance and clears dirty badge; Ctrl+Shift+Z redoes it
+            h.document.dispatchEvent({ type: "keydown", key: "z", ctrlKey: true });
+            assert.ok(!h.document.getElementById("inspector-cards").textContent.includes("r/AskScience"));
+            assert.ok(h.document.getElementById("inspector-dirty-badge").classList.contains("hidden"), "Undoing back to baseline must clear dirty badge");
+
+            h.document.dispatchEvent({ type: "keydown", key: "Z", ctrlKey: true, shiftKey: true });
+            assert.ok(h.document.getElementById("inspector-cards").textContent.includes("r/AskScience"));
+            assert.ok(!h.document.getElementById("inspector-dirty-badge").classList.contains("hidden"));
+
+            // Save as Custom Preset modal validates slug, surfaces 409 conflict, then saves with overwrite
+            h.document.getElementById("btn-inspector-save-preset").click();
+            const saveModal = h.document.getElementById("studio-save-preset-modal");
+            assert.ok(!saveModal.classList.contains("hidden"));
+            const keyInput = h.document.getElementById("input-save-preset-key");
+            keyInput.value = "BAD SLUG!";
+            h.document.getElementById("btn-save-preset-submit").click();
+            assert.ok(!h.document.getElementById("save-preset-error").classList.contains("hidden"));
+            assert.equal(savedPresets.length, 0);
+
+            keyInput.value = "my_balanced_systems";
+            h.document.getElementById("btn-save-preset-submit").click();
+            await flushMicrotasks();
+            assert.ok(h.document.getElementById("save-preset-error").textContent.includes("Enable overwrite"));
+
+            h.document.getElementById("check-save-preset-overwrite").checked = true;
+            h.document.getElementById("btn-save-preset-submit").click();
+            await flushMicrotasks();
+            assert.equal(savedPresets.length, 1);
+            assert.ok(saveModal.classList.contains("hidden"));
+            assert.ok(h.document.getElementById("inspector-dirty-badge").classList.contains("hidden"), "Saving custom preset must clear dirty badge");
+            assert.ok(h.document.getElementById("preset-gallery-grid").textContent.includes("Custom"));
+            """
+        )
+
+    def test_builtin_custom_preset_source_filter_diff_cards_and_copy_cli(self) -> None:
+        self._run_node_scenario(
+            r"""
+            const h = createStudioHarness(async (path) => {
+              if (path.startsWith("/api/status")) return { body: { ok: true, csrf_token: "tok", cdp_port: 9222, browsers: [] } };
+              if (path === "/api/presets") {
+                return {
+                  body: {
+                    presets: [
+                      { id: "systems_engineering", name: "Systems Engineering", source: "builtin", description: "", anchor_count: 1, domain_priming_count: 1, custom_feeds_count: 0, golden_ratio_distribution: {}, preview_subreddits: ["rust"] },
+                      { id: "hobby_woodcraft", name: "Woodcraft Pack", source: "custom", description: "Custom pack", anchor_count: 1, domain_priming_count: 1, custom_feeds_count: 1, golden_ratio_distribution: {}, preview_subreddits: ["woodworking"] },
+                    ],
+                  },
+                };
+              }
+              if (path === "/api/presets/hobby_woodcraft") {
+                return {
+                  body: {
+                    name: "Woodcraft Pack",
+                    preset_id: "hobby_woodcraft",
+                    source: "custom",
+                    anchor_subreddits: [{ name: "woodworking", category: "aesthetic_leisure" }],
+                    domain_priming_subreddits: [{ name: "handtools", category: "domain_priming" }],
+                    custom_feeds: [{ feed_name: "craft_deep", display_name: "Craft Deep", subreddits: ["joinery"] }],
+                  },
+                };
+              }
+              if (path === "/api/audit") return { body: { audit: { composite_health_score: 80, actual_velocity_distribution_pct: {}, target_distribution_pct: {}, per_subreddit_shares: [], recommendations: [] } } };
+              if (path === "/api/diff") {
+                return {
+                  body: {
+                    diff: {
+                      to_subscribe: ["woodworking", "handtools"],
+                      already_subscribed: ["unixporn"],
+                      to_unsubscribe: ["memes"],
+                      unmanaged_kept: ["Fedora"],
+                      custom_feeds: {
+                        craft_deep: { action: "create", added_subreddits: ["joinery"], removed_subreddits: [], final_subreddits: ["joinery"] },
+                      },
+                    },
+                  },
+                };
+              }
+              if (path === "/api/snapshots") return { body: { snapshots: [] } };
+              return { body: {} };
+            });
+
+            await h.boot();
+
+            // Easy Mode source chips filter All / Built-in / Custom cleanly
+            const easySources = h.document.getElementById("easy-source-chips");
+            const customBtn = easySources.querySelector('button[data-source="custom"]');
+            assert.ok(customBtn && customBtn.textContent.includes("Custom (1)"));
+            customBtn.click();
+            const easyCards = h.document.getElementById("easy-preset-grid").querySelectorAll(".easy-preset-card");
+            assert.equal(easyCards.length, 1);
+            assert.ok(easyCards[0].textContent.includes("Woodcraft Pack"));
+            assert.ok(easyCards[0].textContent.includes("Custom"));
+
+            // Select custom preset and run Preview Diff -> renders color-coded diff cards + live filter
+            easyCards[0].click();
+            await flushMicrotasks();
+            h.document.getElementById("btn-diff").click();
+            await flushMicrotasks();
+
+            const diffBox = h.document.getElementById("diff-preview-box");
+            assert.ok(diffBox.querySelector(".diff-card-add").textContent.includes("r/woodworking"));
+            assert.ok(diffBox.querySelector(".diff-card-remove").textContent.includes("r/memes"));
+            assert.ok(diffBox.querySelector(".diff-card-kept").textContent.includes("r/Fedora"));
+            assert.ok(diffBox.querySelector(".diff-card-feeds").textContent.includes("craft_deep"));
+
+            const filterInput = diffBox.querySelector(".diff-filter-input");
+            filterInput.value = "wood";
+            filterInput.dispatchEvent({ type: "input", target: filterInput });
+            assert.ok(diffBox.querySelector(".diff-card-add").textContent.includes("r/woodworking"));
+            assert.ok(!diffBox.querySelector(".diff-card-add").textContent.includes("r/handtools"));
+
+            // Copy CLI Command copies exact command & renders preview
+            h.document.getElementById("check-prune").checked = true;
+            h.document.getElementById("input-keep").value = "Fedora";
+            h.document.getElementById("btn-copy-cli").click();
+            await flushMicrotasks();
+            assert.equal(h.clipboardWrites.length, 1);
+            assert.ok(h.clipboardWrites[0].includes("--preset hobby_woodcraft"));
+            assert.ok(h.clipboardWrites[0].includes("--prune"));
+            assert.ok(h.clipboardWrites[0].includes("--keep Fedora"));
+            assert.ok(!h.document.getElementById("cli-command-preview").classList.contains("hidden"));
             """
         )
 

@@ -26,6 +26,15 @@
     quant_finance_economics: "science_sec",
   };
 
+  const PRESET_SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,48}$/;
+  const MAX_UNDO_HISTORY = 50;
+
+  const SOURCE_TABS = [
+    { id: "all", label: "All" },
+    { id: "builtin", label: "Built-in" },
+    { id: "custom", label: "Custom" },
+  ];
+
   const CATEGORY_TABS = [
     { id: "all", label: "All" },
     { id: "pinned", label: "Pinned" },
@@ -38,11 +47,18 @@
   const state = {
     csrfToken: "",
     uiMode: "easy",
+    activeTab: "lab",
     aboutOpen: false,
     aboutData: null,
     aboutTheme: "all",
     aboutReturnFocusId: null,
     aboutReturnFocusEl: null,
+    doctorOpen: false,
+    doctorReturnFocusEl: null,
+    savePresetOpen: false,
+    savePresetReturnFocusEl: null,
+    shortcutsOpen: false,
+    shortcutsReturnFocusEl: null,
     status: null,
     presets: [],
     presetsLoaded: false,
@@ -52,12 +68,19 @@
     activePresetId: null,
     activeManifest: null,
     originalManifest: null,
+    savedBaselineJson: "",
+    isDirty: false,
+    undoStack: [],
+    redoStack: [],
+    pendingRebalance: null,
     excludedSubs: new Set(),
     resumeEvidences: [],
     resumeFilename: "",
     resumeUploading: false,
     mixerWeights: {},
     lastAudit: null,
+    easySource: "all",
+    gallerySource: "all",
     easyCategory: "all",
     galleryCategory: "all",
     pinnedPresets: new Set(),
@@ -444,6 +467,7 @@
     if (state.aboutOpen) {
       closeAboutView(false);
     }
+    state.activeTab = tabName || "lab";
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       const active = btn.getAttribute("data-tab") === tabName;
       btn.classList.toggle("active", active);
@@ -512,6 +536,7 @@
   }
 
   function clearStaleManifestBanners() {
+    state.pendingRebalance = null;
     const easyBanner = document.getElementById("easy-apply-result");
     if (easyBanner) {
       easyBanner.className = "easy-banner hidden";
@@ -527,10 +552,102 @@
       analyticsBanner.className = "easy-banner hidden";
       clearNode(analyticsBanner);
     }
+    const analyticsRebalance = document.getElementById("analytics-rebalance-box");
+    if (analyticsRebalance) {
+      analyticsRebalance.className = "rebalance-box hidden";
+      clearNode(analyticsRebalance);
+    }
+    const cliPreview = document.getElementById("cli-command-preview");
+    if (cliPreview) {
+      cliPreview.className = "cli-preview hidden";
+      clearNode(cliPreview);
+    }
     const diffBox = document.getElementById("diff-preview-box");
     if (diffBox) {
       renderConsoleDiffEmptyState(diffBox);
     }
+  }
+
+  function serializeManifestState() {
+    if (!state.activeManifest) return "";
+    return JSON.stringify({
+      manifest: state.activeManifest,
+      excluded: [...state.excludedSubs].sort(),
+    });
+  }
+
+  function updateDirtyAndHistoryUi() {
+    const hasManifest = Boolean(state.activeManifest);
+    state.isDirty = hasManifest && state.savedBaselineJson !== "" && serializeManifestState() !== state.savedBaselineJson;
+
+    const inspDirty = document.getElementById("inspector-dirty-badge");
+    if (inspDirty) inspDirty.classList.toggle("hidden", !state.isDirty);
+
+    const activeDirty = document.getElementById("active-dirty-badge");
+    if (activeDirty) activeDirty.classList.toggle("hidden", !state.isDirty);
+
+    const undoBtn = document.getElementById("btn-inspector-undo");
+    if (undoBtn) {
+      undoBtn.disabled = state.undoStack.length === 0;
+      undoBtn.textContent = state.undoStack.length > 0 ? `Undo (${state.undoStack.length})` : "Undo";
+    }
+    const redoBtn = document.getElementById("btn-inspector-redo");
+    if (redoBtn) {
+      redoBtn.disabled = state.redoStack.length === 0;
+      redoBtn.textContent = state.redoStack.length > 0 ? `Redo (${state.redoStack.length})` : "Redo";
+    }
+    const savePresetBtn = document.getElementById("btn-inspector-save-preset");
+    if (savePresetBtn) {
+      savePresetBtn.classList.toggle("hidden", !hasManifest);
+    }
+  }
+
+  function pushUndoSnapshot(label = "Edit") {
+    if (!state.activeManifest) return;
+    state.undoStack.push({
+      manifest: JSON.parse(JSON.stringify(state.activeManifest)),
+      excludedSubs: [...state.excludedSubs],
+      label: String(label || "Edit"),
+    });
+    if (state.undoStack.length > MAX_UNDO_HISTORY) {
+      state.undoStack.shift();
+    }
+    state.redoStack = [];
+    updateDirtyAndHistoryUi();
+  }
+
+  function undoManifestMutation() {
+    if (state.undoStack.length === 0 || !state.activeManifest) {
+      showToast("Nothing to undo.", "info");
+      return false;
+    }
+    const prev = state.undoStack.pop();
+    state.redoStack.push({
+      manifest: JSON.parse(JSON.stringify(state.activeManifest)),
+      excludedSubs: [...state.excludedSubs],
+      label: prev.label,
+    });
+    state.activeManifest = prev.manifest;
+    state.excludedSubs = new Set(prev.excludedSubs || []);
+    applyManifestMutation(`Undid: ${prev.label}`);
+    return true;
+  }
+
+  function redoManifestMutation() {
+    if (state.redoStack.length === 0 || !state.activeManifest) {
+      showToast("Nothing to redo.", "info");
+      return false;
+    }
+    const next = state.redoStack.pop();
+    state.undoStack.push({
+      manifest: JSON.parse(JSON.stringify(state.activeManifest)),
+      excludedSubs: [...state.excludedSubs],
+      label: next.label,
+    });
+    state.activeManifest = next.manifest;
+    state.excludedSubs = new Set(next.excludedSubs || []);
+    applyManifestMutation(`Redid: ${next.label}`);
+    return true;
   }
 
   function updateEasyExportButtons() {
@@ -590,14 +707,18 @@
   function setActiveManifest(manifest, resetExcluded = true, presetId = null, saveOriginal = true) {
     state.activeManifest = manifest;
     state.activePresetId = presetId || null;
-    if (saveOriginal) {
-      state.originalManifest = manifest ? JSON.parse(JSON.stringify(manifest)) : null;
-    }
     if (resetExcluded) {
       state.excludedSubs.clear();
     }
+    if (saveOriginal) {
+      state.originalManifest = manifest ? JSON.parse(JSON.stringify(manifest)) : null;
+      state.undoStack = [];
+      state.redoStack = [];
+      state.savedBaselineJson = manifest ? serializeManifestState() : "";
+    }
     clearStaleManifestBanners();
     updateActiveBar();
+    updateDirtyAndHistoryUi();
     updateEasySelectedBadge();
     updateEasyExportButtons();
     updateEasyReadiness();
@@ -665,6 +786,13 @@
             text: `Target impression ratio: ${aesPct}% Leisure · ${cogPct}% Curiosity · ${domPct}% Domain`,
           }),
           el("button", {
+            id: "easy-btn-rebalance",
+            type: "button",
+            class: "btn btn-secondary btn-xs",
+            text: "Auto-Rebalance Diet",
+            onclick: () => handleRebalance("easy-rebalance-box", "easy-btn-rebalance"),
+          }),
+          el("button", {
             type: "button",
             class: "btn btn-ghost btn-xs",
             text: "Customize in Inspector →",
@@ -721,6 +849,7 @@
       }
       container.appendChild(el("div", { class: "easy-preview-feeds" }, feedNodes));
     }
+    container.appendChild(el("div", { id: "easy-rebalance-box", class: "rebalance-box hidden", "aria-live": "polite" }));
   }
 
   function updateActiveBar() {
@@ -984,7 +1113,8 @@
 
       const ontPill = document.getElementById("pill-ontology");
       if (ontPill) {
-        ontPill.textContent = `Ontology: ${status.ontology_subreddit_count || 0} subs · ${status.presets_count || 0} presets`;
+        const totalPresets = status.total_presets_count || status.presets_count || 0;
+        ontPill.textContent = `Ontology: ${status.ontology_subreddit_count || 0} subs · ${totalPresets} presets`;
       }
 
       const cdpBadge = document.getElementById("console-cdp-badge");
@@ -1528,9 +1658,12 @@
   }
 
   function applyManifestMutation(toastMsg = null) {
+    state.pendingRebalance = null;
     updateActiveBar();
+    updateDirtyAndHistoryUi();
     updateEasySelectedBadge();
     updateEasyExportButtons();
+    updateEasyReadiness();
     renderEasyPresetPreview();
     renderInspector();
     scheduleAnalyticsRefresh();
@@ -1594,6 +1727,7 @@
       return false;
     }
     setInspectorEditorFeedback("");
+    pushUndoSnapshot(`Add r/${subName}`);
     ensureManifestArrays(m);
     const key = subName.toLowerCase();
     state.excludedSubs.delete(key);
@@ -1631,6 +1765,7 @@
   function moveSubredditTier(item) {
     const m = state.activeManifest;
     if (!m || !item) return;
+    pushUndoSnapshot(`Move r/${item.name}`);
     ensureManifestArrays(m);
     const key = item.name.toLowerCase();
     state.excludedSubs.delete(key);
@@ -1687,6 +1822,7 @@
       return false;
     }
     setInspectorEditorFeedback("");
+    pushUndoSnapshot(`Create feed ${displayName}`);
     m.custom_feeds.push({
       feed_name: feedSlug,
       display_name: displayName,
@@ -1699,6 +1835,7 @@
   function removeCustomFeedFromManifest(feedName) {
     const m = state.activeManifest;
     if (!m || !Array.isArray(m.custom_feeds)) return;
+    pushUndoSnapshot(`Remove feed ${feedName}`);
     m.custom_feeds = m.custom_feeds.filter((f) => f.feed_name !== feedName);
     applyManifestMutation(`Removed Custom Feed "${feedName}"`);
   }
@@ -1708,6 +1845,7 @@
       showToast("No original manifest to reset to.", "err");
       return;
     }
+    pushUndoSnapshot("Reset to original");
     const restored = JSON.parse(JSON.stringify(state.originalManifest));
     setActiveManifest(restored, true, state.activePresetId, false);
     scheduleAnalyticsRefresh();
@@ -1993,6 +2131,7 @@
       });
       toggle.checked = !isExcluded;
       toggle.addEventListener("change", () => {
+        pushUndoSnapshot(`${toggle.checked ? "Include" : "Exclude"} r/${item.name}`);
         if (toggle.checked) {
           state.excludedSubs.delete(subKey);
         } else {
@@ -2148,6 +2287,41 @@
     ]);
   }
 
+  function getPresetSource(preset) {
+    return preset && preset.source === "custom" ? "custom" : "builtin";
+  }
+
+  function buildSourceBadge(preset) {
+    const isCustom = getPresetSource(preset) === "custom";
+    return el("span", {
+      class: `badge ${isCustom ? "badge-source-custom" : "badge-source-builtin"}`,
+      text: isCustom ? "Custom" : "Built-in",
+    });
+  }
+
+  function renderSourceChips(containerId, activeSource, onSelect) {
+    const container = document.getElementById(containerId);
+    if (!container) return;
+    clearNode(container);
+    const totalCount = state.presets.length;
+    const builtinCount = state.presets.filter((p) => getPresetSource(p) === "builtin").length;
+    const customCount = totalCount - builtinCount;
+    const counts = { all: totalCount, builtin: builtinCount, custom: customCount };
+    for (const src of SOURCE_TABS) {
+      const active = activeSource === src.id;
+      container.appendChild(
+        el("button", {
+          type: "button",
+          class: `chip chip-btn${active ? " active" : ""}`,
+          "aria-pressed": active ? "true" : "false",
+          "data-source": src.id,
+          text: `${src.label} (${counts[src.id] || 0})`,
+          onclick: () => onSelect(src.id),
+        })
+      );
+    }
+  }
+
   function renderCategoryChips(containerId, activeCat, onSelect) {
     const container = document.getElementById(containerId);
     if (!container) return;
@@ -2168,9 +2342,11 @@
     }
   }
 
-  function filterAndSortPresets(searchQuery, categoryId) {
+  function filterAndSortPresets(searchQuery, categoryId, sourceFilter = "all") {
     const q = String(searchQuery || "").trim().toLowerCase();
     const filtered = state.presets.filter((p) => {
+      const src = getPresetSource(p);
+      if (sourceFilter && sourceFilter !== "all" && src !== sourceFilter) return false;
       if (categoryId === "pinned" && !state.pinnedPresets.has(p.id)) return false;
       if (categoryId !== "all" && categoryId !== "pinned") {
         const pCat = PRESET_CATEGORIES[p.id] || "other";
@@ -2178,7 +2354,7 @@
       }
       if (!q) return true;
       const subsText = Array.isArray(p.preview_subreddits) ? p.preview_subreddits.join(" ") : "";
-      return `${p.id} ${p.name} ${p.description} ${subsText}`.toLowerCase().includes(q);
+      return `${p.id} ${p.name} ${p.description} ${src} ${subsText}`.toLowerCase().includes(q);
     });
     return filtered.sort((a, b) => {
       const aPin = state.pinnedPresets.has(a.id) ? 0 : 1;
@@ -2199,6 +2375,10 @@
   }
 
   function renderEasyPresets() {
+    renderSourceChips("easy-source-chips", state.easySource, (srcId) => {
+      state.easySource = srcId;
+      renderEasyPresets();
+    });
     renderCategoryChips("easy-category-chips", state.easyCategory, (catId) => {
       state.easyCategory = catId;
       renderEasyPresets();
@@ -2224,7 +2404,7 @@
       );
       return;
     }
-    const list = filterAndSortPresets(searchEl && searchEl.value, state.easyCategory);
+    const list = filterAndSortPresets(searchEl && searchEl.value, state.easyCategory, state.easySource);
 
     if (list.length === 0) {
       grid.appendChild(
@@ -2241,6 +2421,7 @@
               onclick: () => {
                 if (searchEl) searchEl.value = "";
                 state.easyCategory = "all";
+                state.easySource = "all";
                 renderEasyPresets();
               },
             }),
@@ -2282,7 +2463,7 @@
       }, [
         el("div", { class: "preset-card-head" }, [
           el("div", { class: "preset-title", text: isLoading ? `${p.name} (Loading...)` : p.name }),
-          pinBtn,
+          el("div", { class: "action-row-tight" }, [buildSourceBadge(p), pinBtn]),
         ]),
         el("div", { class: "preset-desc", text: p.description || "" }),
         buildMiniRatioBar(p.golden_ratio_distribution),
@@ -2624,10 +2805,23 @@
   }
 
   function renderPresetGallery() {
+    renderSourceChips("gallery-source-chips", state.gallerySource, (srcId) => {
+      state.gallerySource = srcId;
+      renderPresetGallery();
+    });
     renderCategoryChips("gallery-category-chips", state.galleryCategory, (catId) => {
       state.galleryCategory = catId;
       renderPresetGallery();
     });
+    const countBadge = document.getElementById("gallery-count-badge");
+    if (countBadge) {
+      const builtinCount = state.presets.filter((p) => getPresetSource(p) === "builtin").length;
+      const customCount = state.presets.length - builtinCount;
+      countBadge.textContent =
+        customCount > 0
+          ? `${state.presets.length} Presets (${builtinCount} Built-in · ${customCount} Custom)`
+          : `${state.presets.length} Presets`;
+    }
     const grid = document.getElementById("preset-gallery-grid");
     if (!grid) return;
     clearNode(grid);
@@ -2649,7 +2843,7 @@
       );
       return;
     }
-    const list = filterAndSortPresets(searchEl && searchEl.value, state.galleryCategory);
+    const list = filterAndSortPresets(searchEl && searchEl.value, state.galleryCategory, state.gallerySource);
 
     if (list.length === 0) {
       grid.appendChild(
@@ -2666,6 +2860,7 @@
               onclick: () => {
                 if (searchEl) searchEl.value = "";
                 state.galleryCategory = "all";
+                state.gallerySource = "all";
                 renderPresetGallery();
               },
             }),
@@ -2683,14 +2878,17 @@
         el("div", {}, [
           el("div", { class: "preset-card-head" }, [
             el("div", { class: "preset-title", text: p.name }),
-            el("button", {
-              type: "button",
-              class: `pin-btn${isPinned ? " pinned" : ""}`,
-              "aria-pressed": isPinned ? "true" : "false",
-              "aria-label": `${isPinned ? "Unpin" : "Pin"} ${p.name}`,
-              text: isPinned ? "★" : "☆",
-              onclick: () => togglePinPreset(p.id),
-            }),
+            el("div", { class: "action-row-tight" }, [
+              buildSourceBadge(p),
+              el("button", {
+                type: "button",
+                class: `pin-btn${isPinned ? " pinned" : ""}`,
+                "aria-pressed": isPinned ? "true" : "false",
+                "aria-label": `${isPinned ? "Unpin" : "Pin"} ${p.name}`,
+                text: isPinned ? "★" : "☆",
+                onclick: () => togglePinPreset(p.id),
+              }),
+            ]),
           ]),
           el("div", { class: "meta-line", text: `${p.id} · ${(p.anchor_count || 0) + (p.domain_priming_count || 0)} tier-1` }),
           el("p", { class: "preset-desc", text: p.description || "" }),
@@ -3061,6 +3259,183 @@
     });
   }
 
+  // --- 1-Click Auto-Rebalance ---
+  function applyRebalancedManifest(rebalanceRes, containerId) {
+    if (!rebalanceRes || !rebalanceRes.manifest) return;
+    pushUndoSnapshot("Auto-Rebalance Diet");
+    state.activeManifest = JSON.parse(JSON.stringify(rebalanceRes.manifest));
+    state.excludedSubs.clear();
+    state.pendingRebalance = null;
+    if (rebalanceRes.after) {
+      state.lastAudit = rebalanceRes.after;
+      renderAnalytics(rebalanceRes.after);
+    }
+    const box = document.getElementById(containerId);
+    if (box) {
+      box.className = "rebalance-box hidden";
+      clearNode(box);
+    }
+    const analyticsBox = document.getElementById("analytics-rebalance-box");
+    if (analyticsBox) {
+      analyticsBox.className = "rebalance-box hidden";
+      clearNode(analyticsBox);
+    }
+    updateActiveBar();
+    updateDirtyAndHistoryUi();
+    updateEasySelectedBadge();
+    updateEasyExportButtons();
+    updateEasyReadiness();
+    renderEasyPresetPreview();
+    renderInspector();
+    if (!rebalanceRes.after) {
+      scheduleAnalyticsRefresh();
+    }
+    const delta = Number(rebalanceRes.score_delta || 0);
+    const deltaText = delta >= 0 ? `+${delta.toFixed(1)}` : delta.toFixed(1);
+    showToast(`Applied rebalanced diet (${deltaText} Health Score · Ctrl+Z to undo)`);
+  }
+
+  function renderRebalanceResult(containerId, res) {
+    const box = document.getElementById(containerId);
+    if (!box) return;
+    clearNode(box);
+    box.className = "rebalance-box";
+
+    const before = res.before || {};
+    const after = res.after || {};
+    const beforeScore = Number(before.composite_health_score ?? 0);
+    const afterScore = Number(after.composite_health_score ?? beforeScore);
+    const scoreDelta = typeof res.score_delta === "number" ? res.score_delta : afterScore - beforeScore;
+    const beforeDrift = Number(before.golden_ratio_tvd_drift ?? 0);
+    const afterDrift = Number(after.golden_ratio_tvd_drift ?? beforeDrift);
+    const driftDelta = typeof res.drift_delta === "number" ? res.drift_delta : afterDrift - beforeDrift;
+    const changes = Array.isArray(res.changes) ? res.changes : [];
+    const warnings = Array.isArray(res.warnings) ? res.warnings.filter(Boolean) : [];
+    const canApply = Boolean(res.manifest) && (Boolean(res.improved) || changes.length > 0);
+
+    const scoreSign = scoreDelta >= 0 ? "+" : "";
+    const driftSign = driftDelta > 0 ? "+" : "";
+
+    box.appendChild(
+      el("div", { class: "banner-row" }, [
+        el("strong", {
+          text: res.improved
+            ? `Auto-Rebalance Proposal (${changes.length} swap${changes.length === 1 ? "" : "s"})`
+            : "Diet Already Balanced",
+        }),
+        el("span", {
+          class: `badge ${res.improved ? "badge-ok" : "badge-accent"}`,
+          text: res.improved ? "Improved" : "Optimal",
+        }),
+      ])
+    );
+
+    box.appendChild(
+      el("div", { class: "rebalance-metrics" }, [
+        el("span", {
+          class: `badge ${scoreDelta > 0 ? "badge-ok" : "badge-accent"}`,
+          text: `Health: ${beforeScore.toFixed(1)} → ${afterScore.toFixed(1)} (${scoreSign}${scoreDelta.toFixed(1)})`,
+        }),
+        el("span", {
+          class: `badge ${driftDelta < 0 ? "badge-ok" : ""}`,
+          text: `TVD Drift: ${beforeDrift.toFixed(3)} → ${afterDrift.toFixed(3)} (${driftSign}${driftDelta.toFixed(3)})`,
+        }),
+      ])
+    );
+
+    if (changes.length > 0) {
+      const list = el("ul", { class: "rebalance-changes-list" });
+      for (const ch of changes) {
+        const parts = [
+          el("span", { class: `badge ${pillarBadgeClass(ch.category)}`, text: ch.category || "pillar" }),
+          el("span", { class: "badge", text: ch.action || "swap" }),
+        ];
+        if (ch.removed) {
+          parts.push(el("span", { class: "chip chip-remove", text: `- r/${ch.removed}` }));
+        }
+        if (ch.added) {
+          parts.push(el("span", { class: "chip chip-add", text: `+ r/${ch.added}` }));
+        }
+        if (ch.reason) {
+          parts.push(el("span", { class: "meta-line", text: ch.reason }));
+        }
+        list.appendChild(el("li", { class: "rebalance-change-item" }, parts));
+      }
+      box.appendChild(list);
+    } else {
+      box.appendChild(
+        el("div", {
+          class: "meta-line",
+          text: "No beneficial swaps found — your active diet already aligns tightly with your Golden Ratio targets.",
+        })
+      );
+    }
+
+    if (warnings.length > 0) {
+      box.appendChild(el("div", { class: "summary-warn-box", text: warnings.join(" · ") }));
+    }
+
+    const dismiss = () => {
+      state.pendingRebalance = null;
+      box.className = "rebalance-box hidden";
+      clearNode(box);
+    };
+
+    box.appendChild(
+      el("div", { class: "summary-card-actions" }, [
+        canApply
+          ? el("button", {
+              type: "button",
+              class: "btn btn-primary btn-sm",
+              text: "Apply Rebalanced Diet",
+              onclick: () => applyRebalancedManifest(res, containerId),
+            })
+          : null,
+        el("button", {
+          type: "button",
+          class: "btn btn-ghost btn-sm",
+          text: "Dismiss",
+          onclick: dismiss,
+        }),
+      ])
+    );
+  }
+
+  async function handleRebalance(containerId, triggerBtnId) {
+    const m = getEffectiveManifest();
+    if (!m) {
+      showToast("Load or generate a manifest before rebalancing.", "warn");
+      return;
+    }
+    await withButtonBusy(triggerBtnId, "Rebalancing...", async () => {
+      try {
+        const sAes = document.getElementById("slider-aes");
+        const sCog = document.getElementById("slider-cog");
+        const sDom = document.getElementById("slider-dom");
+        const targetRatio = [
+          sAes ? Number(sAes.value) : 40,
+          sCog ? Number(sCog.value) : 35,
+          sDom ? Number(sDom.value) : 25,
+        ];
+        const res = await apiPost("/api/rebalance", {
+          manifest: m,
+          target_ratio: targetRatio,
+          max_swaps: 4,
+        });
+        state.pendingRebalance = res;
+        renderRebalanceResult(containerId, res);
+        if (res.improved) {
+          showToast(`Rebalance ready: +${Number(res.score_delta || 0).toFixed(1)} Health Score`);
+        } else {
+          showToast("Active diet is already well-balanced", "info");
+        }
+      } catch (err) {
+        const friendly = formatFriendlyError(err);
+        showToast(`Rebalance failed: ${friendly}`, "err");
+      }
+    });
+  }
+
   function appendDonutRing(svg, cx, cy, r, strokeWidth, segments) {
     const circ = 2 * Math.PI * r;
     let offset = 0;
@@ -3318,6 +3693,121 @@
     const isOffline = diff.mode === "offline_preview" || diff.cdp_reachable === false;
     const warnings = Array.isArray(diff.warnings) ? diff.warnings.map((w) => normalizeFailureError(w, "")).filter(Boolean) : [];
 
+    const filterInput = el("input", {
+      type: "search",
+      class: "input input-sm diff-filter-input",
+      placeholder: "Filter diff subreddits or custom feeds...",
+      "aria-label": "Filter diff entries",
+    });
+    const sectionsGrid = el("div", { class: "diff-sections-grid" });
+
+    const renderSections = () => {
+      clearNode(sectionsGrid);
+      const q = String(filterInput.value || "").trim().toLowerCase();
+      const matchSub = (s) => !q || String(s).toLowerCase().includes(q);
+      const fSub = toSub.filter(matchSub);
+      const fUnsub = toUnsub.filter(matchSub);
+      const fAlready = already.filter(matchSub);
+      const fKept = kept.filter(matchSub);
+      const fFeeds = Object.entries(feeds).filter(([fname, fdata]) => {
+        if (!q) return true;
+        const subs = (fdata && Array.isArray(fdata.final_subreddits) ? fdata.final_subreddits : []).join(" ");
+        return `${fname} ${(fdata && fdata.action) || ""} ${subs}`.toLowerCase().includes(q);
+      });
+
+      sectionsGrid.appendChild(
+        el("div", { class: "diff-section-card diff-card-add" }, [
+          el("div", { class: "diff-section-head" }, [
+            el("span", { text: "Added / To Subscribe" }),
+            el("span", { class: "badge badge-ok", text: String(fSub.length) }),
+          ]),
+          fSub.length > 0
+            ? el(
+                "div",
+                { class: "chip-row chip-row-inline" },
+                fSub.map((s) => el("span", { class: "chip chip-add", text: `+ r/${s}` }))
+              )
+            : el("div", {
+                class: "meta-line",
+                text: q ? "No matching additions." : "All Tier-1 subreddits already subscribed.",
+              }),
+        ])
+      );
+
+      sectionsGrid.appendChild(
+        el("div", { class: "diff-section-card diff-card-remove" }, [
+          el("div", { class: "diff-section-head" }, [
+            el("span", { text: "Removed / To Prune" }),
+            el("span", { class: `badge ${fUnsub.length > 0 ? "badge-err" : ""}`, text: String(fUnsub.length) }),
+          ]),
+          fUnsub.length > 0
+            ? el(
+                "div",
+                { class: "chip-row chip-row-inline" },
+                fUnsub.map((s) => el("span", { class: "chip chip-remove", text: `- r/${s}` }))
+              )
+            : el("div", {
+                class: "meta-line",
+                text: q ? "No matching removals." : "No subscriptions will be pruned.",
+              }),
+        ])
+      );
+
+      const keptAll = [
+        ...fAlready.map((s) => ({ name: s, kind: "followed" })),
+        ...fKept.map((s) => ({ name: s, kind: "kept" })),
+      ];
+      sectionsGrid.appendChild(
+        el("div", { class: "diff-section-card diff-card-kept" }, [
+          el("div", { class: "diff-section-head" }, [
+            el("span", { text: "Already Followed / Kept" }),
+            el("span", { class: "badge badge-accent", text: String(keptAll.length) }),
+          ]),
+          keptAll.length > 0
+            ? el(
+                "div",
+                { class: "chip-row chip-row-inline" },
+                keptAll.slice(0, 24).map((item) =>
+                  el("span", {
+                    class: "chip",
+                    text: item.kind === "followed" ? `✓ r/${item.name}` : `kept r/${item.name}`,
+                  })
+                )
+              )
+            : el("div", { class: "meta-line", text: q ? "No matching kept subreddits." : "None." }),
+        ])
+      );
+
+      const feedNodes = [
+        el("div", { class: "diff-section-head" }, [
+          el("span", { text: "Custom Feeds" }),
+          el("span", { class: "badge badge-cog", text: String(fFeeds.length) }),
+        ]),
+      ];
+      if (fFeeds.length > 0) {
+        for (const [fname, fdata] of fFeeds) {
+          const action = (fdata && fdata.action) || "sync";
+          const added = fdata && Array.isArray(fdata.added_subreddits) ? fdata.added_subreddits.length : 0;
+          const removed = fdata && Array.isArray(fdata.removed_subreddits) ? fdata.removed_subreddits.length : 0;
+          const finalCount = fdata && Array.isArray(fdata.final_subreddits) ? fdata.final_subreddits.length : 0;
+          feedNodes.push(
+            el("div", { class: "diff-feed-row" }, [
+              el("strong", { text: `${fname} ` }),
+              el("span", { text: `[${action}] · ${finalCount} subs (+${added} / -${removed})` }),
+            ])
+          );
+        }
+      } else {
+        feedNodes.push(
+          el("div", { class: "meta-line", text: q ? "No matching custom feeds." : "No custom feed changes." })
+        );
+      }
+      sectionsGrid.appendChild(el("div", { class: "diff-section-card diff-card-feeds" }, feedNodes));
+    };
+
+    filterInput.addEventListener("input", renderSections);
+    renderSections();
+
     const card = el("div", { class: `summary-card${isOffline ? " warn" : ""}` }, [
       el("div", { class: "summary-badges" }, [
         isOffline
@@ -3341,12 +3831,8 @@
               "Reddit browser is offline — showing manifest communities as an offline preview. Launch Browser & sign in for an exact live diff.",
           })
         : null,
-      toSub.length > 0
-        ? el("div", { class: "meta-line", text: `Subscribe: ${toSub.map((s) => `r/${s}`).join(", ")}` })
-        : el("div", { class: "meta-line", text: "All Tier-1 subreddits already subscribed." }),
-      toUnsub.length > 0
-        ? el("div", { class: "summary-warn-box", text: `Will prune: ${toUnsub.map((s) => `r/${s}`).join(", ")}` })
-        : null,
+      filterInput,
+      sectionsGrid,
       isOffline
         ? el("div", { class: "summary-card-actions" }, [
             el("button", {
@@ -3360,6 +3846,52 @@
       buildRawJsonDetails(diff),
     ]);
     box.appendChild(card);
+  }
+
+  function buildCliCommand() {
+    const m = getEffectiveManifest();
+    const parts = ["python3", "reddit_curator.py"];
+    if (state.activePresetId && !state.isDirty) {
+      parts.push("--preset", state.activePresetId);
+    } else if (m) {
+      parts.push("--manifest", `${slugifyName(m.name || "manifest")}.json`);
+    } else {
+      parts.push("--preset", "systems_engineering");
+    }
+    const pruneEl = document.getElementById("check-prune");
+    if (pruneEl && pruneEl.checked) {
+      parts.push("--prune");
+    }
+    const keepList = getKeepList();
+    if (keepList.length > 0) {
+      parts.push("--keep", keepList.join(","));
+    }
+    const portInput = document.getElementById("input-cdp-port");
+    const rawPort = portInput ? Number(String(portInput.value || "9222").trim()) : 9222;
+    if (Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535 && rawPort !== 9222) {
+      parts.push("--cdp-port", String(rawPort));
+    }
+    parts.push("--dry-run");
+    return parts.join(" ");
+  }
+
+  async function handleCopyCliCommand() {
+    const cmd = buildCliCommand();
+    const preview = document.getElementById("cli-command-preview");
+    if (preview) {
+      preview.className = "cli-preview";
+      preview.textContent = `$ ${cmd}`;
+    }
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(cmd);
+        showToast("Copied CLI command to clipboard");
+        return;
+      }
+      throw new Error("Clipboard API unavailable");
+    } catch (_) {
+      showToast("Clipboard unavailable — command shown below to copy manually.", "warn");
+    }
   }
 
   function renderSyncCard(box, sync) {
@@ -4130,6 +4662,281 @@
     state.aboutReturnFocusEl = null;
   }
 
+  // --- System Doctor Drawer ---
+  function renderDoctorChecks(data) {
+    const badge = document.getElementById("doctor-status-badge");
+    const hintsBox = document.getElementById("doctor-hints-box");
+    const list = document.getElementById("doctor-checks-list");
+    if (!list) return;
+    clearNode(list);
+
+    const statusStr = String((data && data.status) || "offline_ready");
+    if (badge) {
+      if (statusStr === "ready") {
+        badge.textContent = "Ready";
+        badge.className = "badge badge-ok";
+      } else if (statusStr === "error") {
+        badge.textContent = "Issues Detected";
+        badge.className = "badge badge-err";
+      } else {
+        badge.textContent = "Offline Ready";
+        badge.className = "badge badge-warn";
+      }
+    }
+
+    if (hintsBox) {
+      clearNode(hintsBox);
+      const hints = Array.isArray(data && data.hints) ? data.hints.filter(Boolean) : [];
+      if (hints.length > 0) {
+        hintsBox.className = `easy-banner ${statusStr === "error" ? "err" : "warn"}`;
+        for (const h of hints) {
+          hintsBox.appendChild(el("div", { text: h }));
+        }
+      } else {
+        hintsBox.className = "easy-banner hidden";
+      }
+    }
+
+    const checks = Array.isArray(data && data.checks) ? data.checks : [];
+    if (checks.length === 0) {
+      list.appendChild(buildEmptyState("No diagnostic checks returned", "Click Re-run Diagnostics to try again."));
+      return;
+    }
+
+    for (const ch of checks) {
+      const st = ch.status === "ok" ? "ok" : ch.status === "error" ? "error" : "warn";
+      const pillCls = st === "ok" ? "badge-ok" : st === "error" ? "badge-err" : "badge-warn";
+      const pillTxt = st === "ok" ? "✓ OK" : st === "error" ? "✕ Error" : "⚠ Warn";
+      list.appendChild(
+        el("div", { class: `doctor-check-row status-${st}` }, [
+          el("div", { class: "doctor-check-head" }, [
+            el("span", { class: "doctor-check-label", text: ch.label || ch.id || "Check" }),
+            el("span", { class: `badge ${pillCls}`, text: pillTxt }),
+          ]),
+          ch.detail ? el("div", { class: "meta-line", text: ch.detail }) : null,
+          ch.hint ? el("div", { class: "doctor-check-hint", text: `Hint: ${ch.hint}` }) : null,
+        ])
+      );
+    }
+  }
+
+  async function runDoctorDiagnostics(btnId = null) {
+    const list = document.getElementById("doctor-checks-list");
+    const badge = document.getElementById("doctor-status-badge");
+    const exec = async () => {
+      if (badge) {
+        badge.textContent = "Checking...";
+        badge.className = "badge";
+      }
+      if (list) {
+        clearNode(list);
+        list.appendChild(buildEmptyState("Running environment diagnostics...", "Inspecting Python, ontology, presets, browsers, CDP, and snapshots."));
+      }
+      try {
+        let query = "";
+        try {
+          const port = getCdpPort();
+          query = `?cdp_port=${encodeURIComponent(port)}`;
+        } catch (_) {
+          query = "";
+        }
+        const data = await apiGet(`/api/doctor${query}`);
+        renderDoctorChecks(data);
+      } catch (err) {
+        const friendly = formatFriendlyError(err);
+        if (badge) {
+          badge.textContent = "Error";
+          badge.className = "badge badge-err";
+        }
+        if (list) {
+          clearNode(list);
+          list.appendChild(
+            buildEmptyState("Diagnostics failed", friendly, [
+              el("button", {
+                type: "button",
+                class: "btn btn-secondary btn-sm",
+                text: "Retry",
+                onclick: () => runDoctorDiagnostics("btn-doctor-rerun"),
+              }),
+            ])
+          );
+        }
+        showToast(`Doctor failed: ${friendly}`, "err");
+      }
+    };
+    if (btnId) {
+      await withButtonBusy(btnId, "Running...", exec);
+    } else {
+      await exec();
+    }
+  }
+
+  async function openDoctorDrawer() {
+    state.doctorReturnFocusEl = document.activeElement || null;
+    state.doctorOpen = true;
+    const modal = document.getElementById("studio-doctor-modal");
+    const btn = document.getElementById("btn-doctor");
+    if (modal) modal.classList.remove("hidden");
+    if (btn) btn.setAttribute("aria-pressed", "true");
+    const closeBtn = document.getElementById("btn-doctor-close");
+    if (closeBtn) closeBtn.focus();
+    await runDoctorDiagnostics();
+  }
+
+  function closeDoctorDrawer(restoreFocus = true) {
+    state.doctorOpen = false;
+    const modal = document.getElementById("studio-doctor-modal");
+    const btn = document.getElementById("btn-doctor");
+    if (modal) modal.classList.add("hidden");
+    if (btn) btn.setAttribute("aria-pressed", "false");
+    if (restoreFocus && state.doctorReturnFocusEl && typeof state.doctorReturnFocusEl.focus === "function") {
+      state.doctorReturnFocusEl.focus();
+    }
+    state.doctorReturnFocusEl = null;
+  }
+
+  // --- Save as Custom Preset Modal ---
+  function setSavePresetError(message = "") {
+    const errEl = document.getElementById("save-preset-error");
+    const keyInput = document.getElementById("input-save-preset-key");
+    if (errEl) {
+      errEl.textContent = message;
+      errEl.classList.toggle("hidden", !message);
+    }
+    if (keyInput) {
+      keyInput.classList.toggle("input-invalid", Boolean(message));
+    }
+  }
+
+  function openSavePresetModal() {
+    const m = getEffectiveManifest();
+    if (!m) {
+      showToast("Load or generate a manifest before saving.", "warn");
+      return;
+    }
+    state.savePresetReturnFocusEl = document.activeElement || null;
+    state.savePresetOpen = true;
+    const modal = document.getElementById("studio-save-preset-modal");
+    const keyInput = document.getElementById("input-save-preset-key");
+    const nameInput = document.getElementById("input-save-preset-name");
+    const overwriteCb = document.getElementById("check-save-preset-overwrite");
+    setSavePresetError("");
+
+    const defaultBase = slugifyName(m.name || state.activePresetId || "custom_diet", "custom_diet").replace(/-/g, "_");
+    const suggestedKey =
+      state.activePresetId && state.presets.some((p) => p.id === state.activePresetId && getPresetSource(p) === "custom")
+        ? state.activePresetId
+        : `${defaultBase.slice(0, 40)}_custom`;
+    if (keyInput) keyInput.value = suggestedKey;
+    if (nameInput) nameInput.value = m.name || "Custom Diet";
+    if (overwriteCb) overwriteCb.checked = false;
+    if (modal) modal.classList.remove("hidden");
+    if (keyInput) keyInput.focus();
+  }
+
+  function closeSavePresetModal(restoreFocus = true) {
+    state.savePresetOpen = false;
+    const modal = document.getElementById("studio-save-preset-modal");
+    if (modal) modal.classList.add("hidden");
+    setSavePresetError("");
+    if (restoreFocus && state.savePresetReturnFocusEl && typeof state.savePresetReturnFocusEl.focus === "function") {
+      state.savePresetReturnFocusEl.focus();
+    }
+    state.savePresetReturnFocusEl = null;
+  }
+
+  async function handleSaveCustomPreset() {
+    const m = getEffectiveManifest();
+    if (!m) {
+      setSavePresetError("No active manifest to save.");
+      return;
+    }
+    const keyInput = document.getElementById("input-save-preset-key");
+    const nameInput = document.getElementById("input-save-preset-name");
+    const overwriteCb = document.getElementById("check-save-preset-overwrite");
+    const key = String((keyInput && keyInput.value) || "").trim().toLowerCase();
+    const displayName = String((nameInput && nameInput.value) || "").trim() || m.name || key;
+    const overwrite = Boolean(overwriteCb && overwriteCb.checked);
+
+    if (!PRESET_SLUG_RE.test(key)) {
+      setSavePresetError("Slug key must start with a lowercase letter or digit and use only a-z, 0-9, _, or - (2–49 chars).");
+      return;
+    }
+    setSavePresetError("");
+    m.name = displayName;
+
+    await withButtonBusy("btn-save-preset-submit", "Saving...", async () => {
+      try {
+        const res = await apiPost("/api/presets/save", {
+          key,
+          manifest: m,
+          overwrite,
+        });
+        const savedKey = res.key || key;
+        const savedManifest = res.manifest || m;
+        state.activeManifest = savedManifest;
+        state.activePresetId = savedKey;
+        state.originalManifest = JSON.parse(JSON.stringify(savedManifest));
+        state.excludedSubs.clear();
+        state.savedBaselineJson = serializeManifestState();
+        updateActiveBar();
+        updateDirtyAndHistoryUi();
+        updateEasySelectedBadge();
+        renderEasyPresetPreview();
+        renderInspector();
+        closeSavePresetModal();
+        await loadPresets();
+        await refreshStatus(false);
+        showToast(`Saved custom preset "${savedKey}"`);
+      } catch (err) {
+        const friendly = formatFriendlyError(err);
+        setSavePresetError(friendly);
+        showToast(`Save failed: ${friendly}`, "err");
+      }
+    });
+  }
+
+  // --- Keyboard Shortcuts Modal ---
+  function openShortcutsModal() {
+    state.shortcutsReturnFocusEl = document.activeElement || null;
+    state.shortcutsOpen = true;
+    const modal = document.getElementById("studio-shortcuts-modal");
+    if (modal) modal.classList.remove("hidden");
+    const closeBtn = document.getElementById("btn-shortcuts-close");
+    if (closeBtn) closeBtn.focus();
+  }
+
+  function closeShortcutsModal(restoreFocus = true) {
+    state.shortcutsOpen = false;
+    const modal = document.getElementById("studio-shortcuts-modal");
+    if (modal) modal.classList.add("hidden");
+    if (restoreFocus && state.shortcutsReturnFocusEl && typeof state.shortcutsReturnFocusEl.focus === "function") {
+      state.shortcutsReturnFocusEl.focus();
+    }
+    state.shortcutsReturnFocusEl = null;
+  }
+
+  function focusActiveSearchInput() {
+    let target = null;
+    if (state.aboutOpen) {
+      target = document.getElementById("about-ref-search");
+    } else if (state.uiMode === "easy") {
+      target = document.getElementById("easy-preset-search");
+    } else if (state.activeTab === "inspector") {
+      target = document.getElementById("inspector-search");
+    } else if (state.activeTab === "gallery") {
+      target = document.getElementById("gallery-search");
+    } else if (state.activeTab === "console") {
+      const box = document.getElementById("diff-preview-box");
+      target = (box && box.querySelector(".diff-filter-input")) || document.getElementById("input-keep");
+    } else if (state.activeTab === "lab") {
+      target = document.getElementById("input-query");
+    }
+    if (target && typeof target.focus === "function") {
+      target.focus();
+    }
+  }
+
   function setupJsonDropTarget(node) {
     if (!node) return;
     node.addEventListener("dragover", (ev) => {
@@ -4172,21 +4979,79 @@
 
     const handleStatusPillClick = () => {
       if (state.aboutOpen) closeAboutView(false);
-      if (state.uiMode === "advanced") {
-        switchTab("console");
-        refreshStatusWithToast("btn-refresh-status", "Refreshing...");
-      } else {
-        const step2 = document.getElementById("easy-step-2");
-        if (step2 && typeof step2.scrollIntoView === "function") {
-          step2.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        }
-        refreshStatusWithToast("easy-btn-check", "Checking...");
-      }
+      openDoctorDrawer();
     };
     const pillCdp = document.getElementById("pill-cdp");
     const pillAuth = document.getElementById("pill-auth");
     if (pillCdp) pillCdp.addEventListener("click", handleStatusPillClick);
     if (pillAuth) pillAuth.addEventListener("click", handleStatusPillClick);
+
+    const doctorBtn = document.getElementById("btn-doctor");
+    if (doctorBtn) {
+      doctorBtn.addEventListener("click", () => {
+        if (state.doctorOpen) {
+          closeDoctorDrawer();
+        } else {
+          openDoctorDrawer();
+        }
+      });
+    }
+    const doctorModal = document.getElementById("studio-doctor-modal");
+    if (doctorModal) {
+      doctorModal.addEventListener("click", (ev) => {
+        if (ev.target === doctorModal) closeDoctorDrawer();
+      });
+    }
+    const doctorClose = document.getElementById("btn-doctor-close");
+    if (doctorClose) doctorClose.addEventListener("click", () => closeDoctorDrawer());
+    const doctorCloseFooter = document.getElementById("btn-doctor-close-footer");
+    if (doctorCloseFooter) doctorCloseFooter.addEventListener("click", () => closeDoctorDrawer());
+    const doctorRerun = document.getElementById("btn-doctor-rerun");
+    if (doctorRerun) doctorRerun.addEventListener("click", () => runDoctorDiagnostics("btn-doctor-rerun"));
+    const doctorLaunch = document.getElementById("btn-doctor-launch");
+    if (doctorLaunch) {
+      doctorLaunch.addEventListener("click", async () => {
+        await withButtonBusy("btn-doctor-launch", "Launching...", async () => {
+          try {
+            const port = getCdpPort();
+            await apiPost("/api/launch-browser", { port, browser: null });
+            showToast("Browser CDP launched — re-running diagnostics.");
+            await refreshStatus(true);
+            await runDoctorDiagnostics();
+          } catch (err) {
+            showToast(`Launch failed: ${formatFriendlyError(err)}`, "err");
+          }
+        });
+      });
+    }
+
+    const shortcutsBtn = document.getElementById("btn-shortcuts");
+    if (shortcutsBtn) {
+      shortcutsBtn.addEventListener("click", () => {
+        if (state.shortcutsOpen) {
+          closeShortcutsModal();
+        } else {
+          openShortcutsModal();
+        }
+      });
+    }
+    const shortcutsModal = document.getElementById("studio-shortcuts-modal");
+    if (shortcutsModal) {
+      shortcutsModal.addEventListener("click", (ev) => {
+        if (ev.target === shortcutsModal) closeShortcutsModal();
+      });
+    }
+    const shortcutsClose = document.getElementById("btn-shortcuts-close");
+    if (shortcutsClose) shortcutsClose.addEventListener("click", () => closeShortcutsModal());
+    const shortcutsDone = document.getElementById("btn-shortcuts-done");
+    if (shortcutsDone) shortcutsDone.addEventListener("click", () => closeShortcutsModal());
+    const shortcutsAbout = document.getElementById("btn-shortcuts-about");
+    if (shortcutsAbout) {
+      shortcutsAbout.addEventListener("click", () => {
+        closeShortcutsModal(false);
+        openAboutView("btn-about");
+      });
+    }
 
     document.getElementById("btn-mode-easy").addEventListener("click", () => setUiMode("easy"));
     document.getElementById("btn-mode-advanced").addEventListener("click", () => setUiMode("advanced"));
@@ -4263,7 +5128,33 @@
     document.getElementById("inspector-search").addEventListener("input", renderInspector);
     document.getElementById("inspector-pillar").addEventListener("change", renderInspector);
     document.getElementById("inspector-tier").addEventListener("change", renderInspector);
+    document.getElementById("btn-inspector-undo").addEventListener("click", undoManifestMutation);
+    document.getElementById("btn-inspector-redo").addEventListener("click", redoManifestMutation);
+    document.getElementById("btn-inspector-save-preset").addEventListener("click", openSavePresetModal);
     document.getElementById("btn-inspector-reset").addEventListener("click", resetToOriginalManifest);
+
+    const savePresetModal = document.getElementById("studio-save-preset-modal");
+    if (savePresetModal) {
+      savePresetModal.addEventListener("click", (ev) => {
+        if (ev.target === savePresetModal) closeSavePresetModal();
+      });
+    }
+    const savePresetClose = document.getElementById("btn-save-preset-close");
+    if (savePresetClose) savePresetClose.addEventListener("click", () => closeSavePresetModal());
+    const savePresetCancel = document.getElementById("btn-save-preset-cancel");
+    if (savePresetCancel) savePresetCancel.addEventListener("click", () => closeSavePresetModal());
+    const savePresetSubmit = document.getElementById("btn-save-preset-submit");
+    if (savePresetSubmit) savePresetSubmit.addEventListener("click", handleSaveCustomPreset);
+    const savePresetKeyInput = document.getElementById("input-save-preset-key");
+    if (savePresetKeyInput) {
+      savePresetKeyInput.addEventListener("input", () => setSavePresetError(""));
+      savePresetKeyInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          handleSaveCustomPreset();
+        }
+      });
+    }
 
     const submitAddSub = () => {
       const subInput = document.getElementById("inspector-add-sub");
@@ -4321,6 +5212,12 @@
       if (hadItems) showToast("Cleared mixer", "info");
     });
 
+    const rebalanceAnalyticsBtn = document.getElementById("btn-rebalance-analytics");
+    if (rebalanceAnalyticsBtn) {
+      rebalanceAnalyticsBtn.addEventListener("click", () =>
+        handleRebalance("analytics-rebalance-box", "btn-rebalance-analytics")
+      );
+    }
     document.getElementById("btn-audit-manifest").addEventListener("click", () => auditActiveManifest(false));
     document.getElementById("btn-audit-live").addEventListener("click", auditLiveAccount);
 
@@ -4341,6 +5238,8 @@
     document.getElementById("btn-diff").addEventListener("click", handleDiff);
     document.getElementById("btn-sync-dry").addEventListener("click", () => handleSync(true));
     document.getElementById("btn-sync-live").addEventListener("click", () => handleSync(false));
+    const copyCliBtn = document.getElementById("btn-copy-cli");
+    if (copyCliBtn) copyCliBtn.addEventListener("click", handleCopyCliCommand);
     document.getElementById("btn-refresh-snapshots").addEventListener("click", () =>
       withButtonBusy("btn-refresh-snapshots", "Refreshing...", loadSnapshots)
     );
@@ -4359,6 +5258,21 @@
         if (state.confirmResolver) {
           ev.preventDefault();
           resolveConfirmation(false);
+          return;
+        }
+        if (state.savePresetOpen) {
+          ev.preventDefault();
+          closeSavePresetModal();
+          return;
+        }
+        if (state.shortcutsOpen) {
+          ev.preventDefault();
+          closeShortcutsModal();
+          return;
+        }
+        if (state.doctorOpen) {
+          ev.preventDefault();
+          closeDoctorDrawer();
           return;
         }
         if (state.aboutOpen) {
@@ -4381,17 +5295,37 @@
       }
       const tag = (ev.target && ev.target.tagName) || "";
       if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
-      if (ev.key === "?" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === "z") {
         ev.preventDefault();
-        if (state.aboutOpen) {
-          closeAboutView();
+        if (ev.shiftKey) {
+          redoManifestMutation();
         } else {
-          openAboutView();
+          undoManifestMutation();
         }
         return;
       }
+      if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === "y") {
+        ev.preventDefault();
+        redoManifestMutation();
+        return;
+      }
+      const anyBlockingModal = Boolean(state.confirmResolver || state.doctorOpen || state.savePresetOpen);
+      if (ev.key === "?" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !anyBlockingModal) {
+        ev.preventDefault();
+        if (state.shortcutsOpen) {
+          closeShortcutsModal();
+        } else {
+          openShortcutsModal();
+        }
+        return;
+      }
+      if (ev.key === "/" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !anyBlockingModal && !state.shortcutsOpen) {
+        ev.preventDefault();
+        focusActiveSearchInput();
+        return;
+      }
       if (ev.ctrlKey || ev.altKey || ev.metaKey || ev.shiftKey) return;
-      if (state.aboutOpen || state.confirmResolver) return;
+      if (state.aboutOpen || state.shortcutsOpen || anyBlockingModal) return;
       const tabMap = { "1": "lab", "2": "inspector", "3": "gallery", "4": "analytics", "5": "console" };
       if (tabMap[ev.key] && state.uiMode === "advanced") {
         switchTab(tabMap[ev.key]);

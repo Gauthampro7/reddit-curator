@@ -8,13 +8,16 @@ traversal validation, in-memory upload caps, and workspace blocklists.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import inspect
 import json
 import math
 import os
 import re
 import secrets
+import shutil
 import socket
+import sys
 import threading
 import urllib.parse
 import urllib.request
@@ -70,6 +73,8 @@ MIME_TYPES: dict[str, str] = {
 }
 
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_CUSTOM_PRESET_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
+_RESERVED_PRESET_KEYS = frozenset({"save"})
 _SECRET_KEYS = frozenset(
     {"access_token", "cookies", "cookie", "token_v2", "oauth_token", "github_token", "authorization"}
 )
@@ -110,7 +115,10 @@ def _default_error_hint(status: int, code: str) -> str:
         "INVALID_CSRF": "Refresh the studio page or fetch GET /api/status to obtain a fresh X-Curator-Token.",
         "FORBIDDEN_PATH": "Choose a path inside $HOME or /tmp that is not a protected system or credential directory.",
         "METHOD_NOT_ALLOWED": "Use the HTTP method listed in the Allow response header for this endpoint.",
-        "PRESET_NOT_FOUND": "Fetch GET /api/presets to see the list of available built-in preset IDs.",
+        "PRESET_NOT_FOUND": "Fetch GET /api/presets to see the list of available built-in and custom preset IDs.",
+        "INVALID_PRESET_KEY": "Use a lowercase slug (2-49 chars) matching ^[a-z0-9][a-z0-9_-]{1,48}$, e.g. 'my_systems_diet'.",
+        "BUILTIN_PRESET_IMMUTABLE": "Built-in presets cannot be overwritten. Choose a different custom preset key.",
+        "PRESET_EXISTS": "Pass 'overwrite': true to replace the existing custom preset, or choose a different key.",
         "SNAPSHOT_NOT_FOUND": "Run a live sync first to record a snapshot, or check GET /api/snapshots.",
         "BROWSER_NOT_FOUND": "Install Chromium, Google Chrome, or Brave (RPM or Flatpak), or set browser selection to Auto.",
         "CORRUPT_PRESET": "Repair or restore the preset JSON file in presets/ and retry.",
@@ -1136,10 +1144,15 @@ class DefaultStudioBackend:
         snapshots_dir: Path | None = None,
         cdp_port: int = DEFAULT_CDP_PORT,
         philosophy_path: Path | None = None,
+        custom_presets_dir: Path | None = None,
     ) -> None:
         self.project_root = (project_root or Path(__file__).resolve().parents[2]).resolve()
         self.ontology_path = (ontology_path or (self.project_root / "curator_data" / "subreddit_ontology.json")).resolve()
         self.presets_dir = (presets_dir or (self.project_root / "presets")).resolve()
+        if custom_presets_dir is not None:
+            self.custom_presets_dir = Path(custom_presets_dir).resolve()
+        else:
+            self.custom_presets_dir = (self.project_root / "custom_presets").resolve()
         if snapshots_dir is not None:
             self.snapshots_dir = Path(snapshots_dir).resolve()
         else:
@@ -1149,6 +1162,7 @@ class DefaultStudioBackend:
         self._ontology_cache: dict[str, Any] | None = None
         self._cache_lock = threading.RLock()
         self._mutation_lock = threading.Lock()
+        self._preset_save_lock = threading.Lock()
 
     def _load_ontology_raw(self) -> dict[str, Any]:
         with self._cache_lock:
@@ -1294,12 +1308,25 @@ class DefaultStudioBackend:
 
         return cdp_connected, authenticated, username
 
+    def _count_presets_by_source(self) -> tuple[int, int]:
+        builtin_stems = (
+            {p.stem for p in self.presets_dir.glob("*.json") if p.is_file()}
+            if self.presets_dir.is_dir()
+            else set()
+        )
+        custom_stems = (
+            {p.stem for p in self.custom_presets_dir.glob("*.json") if p.is_file() and p.stem not in builtin_stems}
+            if self.custom_presets_dir.is_dir()
+            else set()
+        )
+        return len(builtin_stems), len(custom_stems)
+
     def get_status(self, cdp_port: int | None = None) -> dict[str, Any]:
         target_port = _validate_cdp_port(cdp_port, self.cdp_port)
         ontology = self._load_ontology_raw()
         subs = ontology.get("subreddits", {})
         ontology_count = len(subs) if isinstance(subs, (dict, list)) else 0
-        presets_count = len(list(self.presets_dir.glob("*.json"))) if self.presets_dir.is_dir() else 0
+        presets_count, custom_presets_count = self._count_presets_by_source()
 
         browsers: list[dict[str, Any]] = []
         try:
@@ -1337,7 +1364,212 @@ class DefaultStudioBackend:
             "username": username,
             "ontology_subreddit_count": ontology_count,
             "presets_count": presets_count,
+            "custom_presets_count": custom_presets_count,
+            "total_presets_count": presets_count + custom_presets_count,
             "browsers": browsers,
+        }
+
+    def get_doctor(self, cdp_port: int | None = None) -> dict[str, Any]:
+        """Run read-only environment and connectivity diagnostics for Web Studio."""
+        target_port = _validate_cdp_port(cdp_port, self.cdp_port)
+        checks: list[dict[str, str]] = []
+
+        # 1. Python runtime
+        py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+        py_ok = sys.version_info >= (3, 10)
+        checks.append(
+            {
+                "id": "python",
+                "label": "Python Runtime",
+                "status": "ok" if py_ok else "error",
+                "detail": f"Python {py_ver}",
+                "hint": "" if py_ok else "Upgrade to Python 3.10 or newer.",
+            }
+        )
+
+        # 2. Core Python dependencies
+        missing_deps = [mod for mod in ("requests", "websockets") if importlib.util.find_spec(mod) is None]
+        checks.append(
+            {
+                "id": "dependencies",
+                "label": "Runtime Dependencies",
+                "status": "ok" if not missing_deps else "error",
+                "detail": (
+                    "requests, websockets installed"
+                    if not missing_deps
+                    else f"Missing: {', '.join(missing_deps)}"
+                ),
+                "hint": (
+                    ""
+                    if not missing_deps
+                    else f"Install missing packages: pip install {' '.join(missing_deps)}"
+                ),
+            }
+        )
+
+        # 3. Subreddit ontology health
+        ontology_ok = False
+        ontology_detail = f"Missing or unreadable: {self.ontology_path.name}"
+        if self.ontology_path.is_file():
+            try:
+                raw_ont = json.loads(self.ontology_path.read_text(encoding="utf-8"))
+                subs = raw_ont.get("subreddits") if isinstance(raw_ont, dict) else None
+                ont_count = len(subs) if isinstance(subs, (dict, list)) else 0
+                if ont_count > 0:
+                    ontology_ok = True
+                    ontology_detail = f"{ont_count} subreddits loaded from {self.ontology_path.name}"
+                else:
+                    ontology_detail = f"{self.ontology_path.name} contains 0 subreddits"
+            except (OSError, json.JSONDecodeError) as exc:
+                ontology_detail = f"Invalid ontology JSON: {_sanitize_error_message(str(exc), 'parse error')}"
+        checks.append(
+            {
+                "id": "ontology",
+                "label": "Subreddit Ontology",
+                "status": "ok" if ontology_ok else "error",
+                "detail": ontology_detail,
+                "hint": "" if ontology_ok else "Verify curator_data/subreddit_ontology.json exists and is valid JSON.",
+            }
+        )
+
+        # 4. Built-in & Custom Presets
+        builtin_count, custom_count = self._count_presets_by_source()
+        presets_ok = builtin_count > 0
+        checks.append(
+            {
+                "id": "presets",
+                "label": "Curated Presets",
+                "status": "ok" if presets_ok else "warn",
+                "detail": f"{builtin_count} built-in, {custom_count} custom",
+                "hint": "" if presets_ok else "Verify the presets/ directory contains valid JSON manifests.",
+            }
+        )
+
+        # 5. Detected Chromium/Chrome/Brave Browsers
+        browsers: list[dict[str, Any]] = []
+        try:
+            from rcurator.browser import BrowserLauncher
+
+            browsers = BrowserLauncher.detect_browsers()
+        except Exception:
+            browsers = []
+        if browsers:
+            names = ", ".join(str(b.get("name") or b.get("browser_id") or "") for b in browsers[:3])
+            suffix = f" (+{len(browsers) - 3} more)" if len(browsers) > 3 else ""
+            checks.append(
+                {
+                    "id": "browsers",
+                    "label": "Supported Browsers",
+                    "status": "ok",
+                    "detail": f"{len(browsers)} detected: {names}{suffix}",
+                    "hint": "",
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "id": "browsers",
+                    "label": "Supported Browsers",
+                    "status": "warn",
+                    "detail": "No Chromium, Chrome, or Brave browser detected",
+                    "hint": "Install Chromium, Google Chrome, or Brave (RPM or Flatpak) for live Reddit sync.",
+                }
+            )
+
+        # 6 & 7. Passive CDP reachability + Reddit authentication
+        cdp_connected, authenticated, username = self._probe_cdp_passive(target_port)
+        checks.append(
+            {
+                "id": "cdp",
+                "label": f"Browser Debug Port ({target_port})",
+                "status": "ok" if cdp_connected else "warn",
+                "detail": f"CDP reachable on 127.0.0.1:{target_port}" if cdp_connected else f"No browser listening on port {target_port}",
+                "hint": "" if cdp_connected else "Click 'Launch Browser' (or run with --remote-debugging-port) to enable live sync.",
+            }
+        )
+        checks.append(
+            {
+                "id": "reddit_auth",
+                "label": "Reddit Session",
+                "status": "ok" if (authenticated and username) else "warn",
+                "detail": (
+                    f"Signed in as u/{username}"
+                    if (authenticated and username)
+                    else ("Browser open, but not signed in to reddit.com" if cdp_connected else "Offline (requires open CDP browser)")
+                ),
+                "hint": (
+                    ""
+                    if (authenticated and username)
+                    else "Sign in to https://www.reddit.com inside the debug browser window, then re-run diagnostics."
+                ),
+            }
+        )
+
+        # 8. PDF Resume Extractors
+        has_pypdf = importlib.util.find_spec("pypdf") is not None
+        has_pdftotext = shutil.which("pdftotext") is not None
+        pdf_tools = [name for name, avail in (("pypdf", has_pypdf), ("pdftotext", has_pdftotext)) if avail]
+        pdf_tools.append("pure-python")
+        checks.append(
+            {
+                "id": "pdf_extractors",
+                "label": "Resume PDF Extractors",
+                "status": "ok" if (has_pypdf or has_pdftotext) else "warn",
+                "detail": f"Available: {', '.join(pdf_tools)}",
+                "hint": (
+                    ""
+                    if (has_pypdf or has_pdftotext)
+                    else "Install pypdf (pip install pypdf) or poppler-utils (pdftotext) for richer PDF resume extraction."
+                ),
+            }
+        )
+
+        # 9. Snapshots directory writability
+        snap_writable = False
+        if self.snapshots_dir.exists():
+            snap_writable = _is_dir_writable(self.snapshots_dir)
+        else:
+            probe = self.snapshots_dir.parent
+            while not probe.exists() and probe != probe.parent:
+                probe = probe.parent
+            snap_writable = _is_dir_writable(probe)
+        checks.append(
+            {
+                "id": "snapshots_dir",
+                "label": "Snapshots Directory",
+                "status": "ok" if snap_writable else "warn",
+                "detail": f"{self.snapshots_dir} ({'writable' if snap_writable else 'read-only'})",
+                "hint": (
+                    ""
+                    if snap_writable
+                    else "Ensure the snapshots directory (or ~/.config/reddit-curator/snapshots) is writable for pre-sync backups."
+                ),
+            }
+        )
+
+        core_ids = {"python", "dependencies", "ontology"}
+        core_ok = all(c["status"] != "error" for c in checks if c["id"] in core_ids)
+        live_sync_ready = core_ok and cdp_connected and bool(authenticated and username)
+        if not core_ok:
+            overall_status = "error"
+        elif live_sync_ready:
+            overall_status = "ready"
+        else:
+            overall_status = "offline_ready"
+
+        hints: list[str] = []
+        for chk in checks:
+            if chk["status"] != "ok" and chk["hint"] and chk["hint"] not in hints:
+                hints.append(chk["hint"])
+
+        return {
+            "ok": True,
+            "status": overall_status,
+            "core_ok": core_ok,
+            "live_sync_ready": live_sync_ready,
+            "cdp_port": target_port,
+            "checks": checks,
+            "hints": hints,
         }
 
     def get_about(self) -> dict[str, Any]:
@@ -1396,11 +1628,18 @@ class DefaultStudioBackend:
         data["presets_count"] = presets_count
         return data
 
-    def list_presets(self) -> list[dict[str, Any]]:
-        if not self.presets_dir.is_dir():
+    def _scan_presets_dir(
+        self,
+        directory: Path,
+        source_label: str,
+        seen_ids: set[str],
+    ) -> list[dict[str, Any]]:
+        if not directory.is_dir():
             return []
         items: list[dict[str, Any]] = []
-        for path in sorted(self.presets_dir.glob("*.json")):
+        for path in sorted(directory.glob("*.json")):
+            if not path.is_file() or path.stem in seen_ids:
+                continue
             try:
                 with path.open("r", encoding="utf-8") as fh:
                     data = json.load(fh)
@@ -1408,6 +1647,7 @@ class DefaultStudioBackend:
                 continue
             if not isinstance(data, dict):
                 continue
+            seen_ids.add(path.stem)
             raw_anchors = data.get("anchor_subreddits")
             raw_priming = data.get("domain_priming_subreddits")
             raw_feeds = data.get("custom_feeds")
@@ -1426,6 +1666,7 @@ class DefaultStudioBackend:
                     "id": path.stem,
                     "name": str(data.get("name") or path.stem),
                     "description": str(data.get("description") or ""),
+                    "source": source_label,
                     "anchor_count": len(anchors),
                     "domain_priming_count": len(priming),
                     "custom_feeds_count": len(feeds),
@@ -1435,17 +1676,42 @@ class DefaultStudioBackend:
             )
         return items
 
+    def list_presets(self, source: str = "all") -> list[dict[str, Any]]:
+        source_norm = str(source or "all").strip().lower()
+        if source_norm not in ("all", "builtin", "custom"):
+            raise StudioHTTPError(
+                HTTPStatus.BAD_REQUEST,
+                f"Invalid preset source filter: {source!r}. Expected 'all', 'builtin', or 'custom'.",
+                code="INVALID_PARAMETER",
+                hint="Use ?source=all, ?source=builtin, or ?source=custom.",
+            )
+        seen_ids: set[str] = set()
+        builtin_items = self._scan_presets_dir(self.presets_dir, "builtin", seen_ids)
+        if source_norm == "builtin":
+            return builtin_items
+        custom_items = self._scan_presets_dir(self.custom_presets_dir, "custom", seen_ids)
+        if source_norm == "custom":
+            return custom_items
+        return builtin_items + custom_items
+
     def get_preset(self, name: str) -> dict[str, Any]:
         safe_name = validate_safe_identifier(name, label="preset name")
         if safe_name.endswith(".json"):
             safe_name = safe_name[:-5]
-        target = resolve_safe_child(
-            self.presets_dir,
-            f"{safe_name}.json",
-            must_exist=True,
-            not_found_code="PRESET_NOT_FOUND",
-            not_found_hint="Fetch GET /api/presets to view available built-in preset IDs.",
-        )
+        source_label = "builtin"
+        target = resolve_safe_child(self.presets_dir, f"{safe_name}.json", must_exist=False)
+        if not target.is_file():
+            custom_target = resolve_safe_child(self.custom_presets_dir, f"{safe_name}.json", must_exist=False)
+            if custom_target.is_file():
+                target = custom_target
+                source_label = "custom"
+            else:
+                raise StudioHTTPError(
+                    HTTPStatus.NOT_FOUND,
+                    f"Preset not found: {safe_name}",
+                    code="PRESET_NOT_FOUND",
+                    hint="Fetch GET /api/presets to view available built-in and custom preset IDs.",
+                )
         try:
             with target.open("r", encoding="utf-8") as fh:
                 data = json.load(fh)
@@ -1462,7 +1728,206 @@ class DefaultStudioBackend:
                 code="CORRUPT_PRESET",
             )
         data.setdefault("preset_id", safe_name)
+        data["source"] = source_label
         return data
+
+    def save_custom_preset(
+        self,
+        key: str,
+        manifest: dict[str, Any],
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        """Validate and atomically persist a custom preset manifest under ``custom_presets/``."""
+        if not isinstance(key, str):
+            raise StudioHTTPError(
+                HTTPStatus.BAD_REQUEST,
+                "Preset key must be a lowercase slug string.",
+                code="INVALID_PRESET_KEY",
+            )
+        clean_key = key.strip()
+        if not _CUSTOM_PRESET_KEY_RE.fullmatch(clean_key) or clean_key in _RESERVED_PRESET_KEYS:
+            raise StudioHTTPError(
+                HTTPStatus.BAD_REQUEST,
+                f"Invalid custom preset key {key!r}: must match ^[a-z0-9][a-z0-9_-]{{1,48}}$ and not be reserved.",
+                code="INVALID_PRESET_KEY",
+            )
+
+        _validate_manifest_structure(manifest)
+        has_entries = any(
+            isinstance(manifest.get(k), list) and len(manifest.get(k) or []) > 0
+            for k in (
+                "anchor_subreddits",
+                "domain_priming_subreddits",
+                "tier1_systems_subreddits",
+                "custom_feeds",
+            )
+        )
+        if not has_entries:
+            raise StudioHTTPError(
+                HTTPStatus.BAD_REQUEST,
+                "Manifest JSON must contain at least one subreddit or custom feed entry.",
+                code="INVALID_MANIFEST",
+                hint=_MANIFEST_SCHEMA_HINT,
+            )
+
+        normalized = self._normalize_manifest_payload(manifest)
+        has_valid_entries = bool(
+            (normalized.get("anchor_subreddits") or [])
+            or (normalized.get("domain_priming_subreddits") or [])
+            or any(
+                isinstance(f, dict) and bool(f.get("subreddits"))
+                for f in (normalized.get("custom_feeds") or [])
+            )
+        )
+        if not has_valid_entries:
+            raise StudioHTTPError(
+                HTTPStatus.BAD_REQUEST,
+                "Manifest JSON contained no valid subreddit names after normalization.",
+                code="INVALID_MANIFEST",
+                hint=_MANIFEST_SCHEMA_HINT,
+            )
+
+        to_store = dict(normalized)
+        to_store.pop("source", None)
+        if not str(to_store.get("name") or "").strip():
+            to_store["name"] = clean_key.replace("_", " ").replace("-", " ").title()
+
+        serialized = json.dumps(_redact_secrets(to_store), indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+
+        with self._preset_save_lock:
+            builtin_path = resolve_safe_child(self.presets_dir, f"{clean_key}.json", must_exist=False)
+            if builtin_path.exists():
+                raise StudioHTTPError(
+                    HTTPStatus.CONFLICT,
+                    f"Cannot overwrite built-in preset {clean_key!r}.",
+                    code="BUILTIN_PRESET_IMMUTABLE",
+                )
+
+            target_path = resolve_safe_child(self.custom_presets_dir, f"{clean_key}.json", must_exist=False)
+            existed = target_path.exists()
+            if existed and not overwrite:
+                raise StudioHTTPError(
+                    HTTPStatus.CONFLICT,
+                    f"Custom preset {clean_key!r} already exists.",
+                    code="PRESET_EXISTS",
+                )
+
+            try:
+                self.custom_presets_dir.mkdir(parents=True, exist_ok=True)
+                tmp_path = target_path.with_name(
+                    f".{clean_key}.json.tmp.{os.getpid()}.{threading.get_ident()}"
+                )
+                try:
+                    with tmp_path.open("w", encoding="utf-8") as fh:
+                        fh.write(serialized)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(tmp_path, target_path)
+                except Exception:
+                    if tmp_path.exists():
+                        tmp_path.unlink(missing_ok=True)
+                    raise
+            except OSError as exc:
+                raise StudioHTTPError(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    f"Could not save custom preset {clean_key!r}: {_sanitize_error_message(str(exc), 'disk error')}",
+                    code="SERVICE_UNAVAILABLE",
+                    hint="Verify the custom_presets/ directory is writable and has available disk space.",
+                ) from exc
+
+        returned_manifest = dict(to_store)
+        returned_manifest["preset_id"] = clean_key
+        returned_manifest["source"] = "custom"
+        return {
+            "ok": True,
+            "key": clean_key,
+            "source": "custom",
+            "overwritten": existed,
+            "path": f"custom_presets/{clean_key}.json",
+            "manifest": returned_manifest,
+        }
+
+    def rebalance_manifest(
+        self,
+        manifest: dict[str, Any],
+        target_ratio: Any = None,
+        max_swaps: int = 4,
+    ) -> dict[str, Any]:
+        """Deterministically rebalance a manifest using ``rcurator.analytics.rebalance_manifest``."""
+        _validate_manifest_structure(manifest)
+        if isinstance(max_swaps, bool) or (
+            isinstance(max_swaps, float) and (not math.isfinite(max_swaps) or not max_swaps.is_integer())
+        ):
+            raise StudioHTTPError(
+                HTTPStatus.BAD_REQUEST,
+                "max_swaps must be an integer between 0 and 20.",
+                code="INVALID_PARAMETER",
+                hint="Pass max_swaps as an integer between 0 and 20 (default: 4).",
+            )
+        try:
+            swaps_val = int(max_swaps)
+        except (TypeError, ValueError) as exc:
+            raise StudioHTTPError(
+                HTTPStatus.BAD_REQUEST,
+                "max_swaps must be an integer between 0 and 20.",
+                code="INVALID_PARAMETER",
+                hint="Pass max_swaps as an integer between 0 and 20 (default: 4).",
+            ) from exc
+        if not (0 <= swaps_val <= 20):
+            raise StudioHTTPError(
+                HTTPStatus.BAD_REQUEST,
+                "max_swaps must be between 0 and 20.",
+                code="INVALID_PARAMETER",
+                hint="Pass max_swaps as an integer between 0 and 20 (default: 4).",
+            )
+
+        resolved_ratio: tuple[int, int, int] | None = None
+        if target_ratio is not None:
+            if isinstance(target_ratio, bool):
+                raise StudioHTTPError(
+                    HTTPStatus.BAD_REQUEST,
+                    "target_ratio must be a 3-element numeric list or 'A:C:D' string.",
+                    code="INVALID_PARAMETER",
+                )
+            resolved_ratio = _normalize_ratio(target_ratio)
+
+        try:
+            from rcurator.analytics import rebalance_manifest as _rebalance_manifest
+        except ImportError as exc:
+            raise StudioHTTPError(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                f"Auto-rebalance engine unavailable: {exc}",
+                code="DEPENDENCY_UNAVAILABLE",
+            ) from exc
+
+        ontology = self._load_ontology_repo()
+        cleaned = _strip_r_prefixes_in_manifest(manifest)
+        try:
+            res = _rebalance_manifest(
+                cleaned,
+                ontology_records=ontology,
+                target_ratio=resolved_ratio,
+                max_swaps=swaps_val,
+            )
+        except ValueError as exc:
+            raise StudioHTTPError(
+                HTTPStatus.BAD_REQUEST,
+                f"Could not rebalance manifest: {_sanitize_error_message(str(exc), 'invalid manifest or parameters')}",
+                code="INVALID_MANIFEST",
+                hint=_MANIFEST_SCHEMA_HINT,
+            ) from exc
+
+        return {
+            "ok": True,
+            "manifest": res["manifest"],
+            "before": res["before"],
+            "after": res["after"],
+            "changes": list(res.get("changes") or []),
+            "improved": bool(res.get("improved", False)),
+            "score_delta": float(res.get("score_delta", 0.0)),
+            "drift_delta": float(res.get("drift_delta", 0.0)),
+            "warnings": list(res.get("warnings") or []),
+        }
 
     def parse_resume_bytes(self, data: bytes, filename: str = "resume.pdf") -> dict[str, Any]:
         try:
@@ -2463,7 +2928,7 @@ class DefaultStudioBackend:
             ) from exc
 
 
-_GET_ONLY_API_ROUTES = frozenset({"/api/status", "/api/presets", "/api/snapshots", "/api/about"})
+_GET_ONLY_API_ROUTES = frozenset({"/api/status", "/api/doctor", "/api/presets", "/api/snapshots", "/api/about"})
 _POST_ONLY_API_ROUTES = frozenset(
     {
         "/api/upload-resume",
@@ -2471,6 +2936,8 @@ _POST_ONLY_API_ROUTES = frozenset(
         "/api/mix",
         "/api/import-manifest",
         "/api/audit",
+        "/api/rebalance",
+        "/api/presets/save",
         "/api/diff",
         "/api/sync",
         "/api/rollback",
@@ -2829,9 +3296,52 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, status_data, send_body=send_body)
                 return
 
+            if path == "/api/doctor":
+                query_params = urllib.parse.parse_qs(parsed.query)
+                raw_cdp_port = query_params.get("cdp_port", [None])[0]
+                backend_doctor = self.studio_server.backend.get_doctor
+                if raw_cdp_port is not None:
+                    req_cdp_port = _validate_cdp_port(raw_cdp_port, self.studio_server.cdp_port)
+                    if _supports_kwarg(backend_doctor, "cdp_port"):
+                        doctor_data = dict(backend_doctor(cdp_port=req_cdp_port))
+                    else:
+                        doctor_data = dict(backend_doctor())
+                else:
+                    doctor_data = dict(backend_doctor())
+                doctor_data.setdefault("ok", True)
+                doctor_data.setdefault("cdp_port", self.studio_server.cdp_port)
+                self._send_json(HTTPStatus.OK, doctor_data, send_body=send_body)
+                return
+
             if path == "/api/presets":
-                presets = self.studio_server.backend.list_presets()
-                self._send_json(HTTPStatus.OK, {"presets": presets}, send_body=send_body)
+                query_params = urllib.parse.parse_qs(parsed.query)
+                raw_source = query_params.get("source", ["all"])[0]
+                backend_list = self.studio_server.backend.list_presets
+                if _supports_kwarg(backend_list, "source"):
+                    presets = backend_list(source=raw_source)
+                else:
+                    presets = backend_list()
+                builtin_count = sum(1 for item in presets if item.get("source", "builtin") != "custom")
+                custom_count = sum(1 for item in presets if item.get("source") == "custom")
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "presets": presets,
+                        "builtin_count": builtin_count,
+                        "custom_count": custom_count,
+                    },
+                    send_body=send_body,
+                )
+                return
+
+            if path in _POST_ONLY_API_ROUTES:
+                self._send_error_envelope(
+                    HTTPStatus.METHOD_NOT_ALLOWED,
+                    f"Method {self.command} is not allowed for {path}; use POST.",
+                    code="METHOD_NOT_ALLOWED",
+                    extra_headers={"Allow": "POST, OPTIONS"},
+                    send_body=send_body,
+                )
                 return
 
             if path.startswith("/api/presets/"):
@@ -2867,16 +3377,6 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/about":
                 about_data = self.studio_server.backend.get_about()
                 self._send_json(HTTPStatus.OK, about_data, send_body=send_body)
-                return
-
-            if path in _POST_ONLY_API_ROUTES:
-                self._send_error_envelope(
-                    HTTPStatus.METHOD_NOT_ALLOWED,
-                    f"Method {self.command} is not allowed for {path}; use POST.",
-                    code="METHOD_NOT_ALLOWED",
-                    extra_headers={"Allow": "POST, OPTIONS"},
-                    send_body=send_body,
-                )
                 return
 
             self._send_error_envelope(
@@ -2945,7 +3445,15 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         path = _normalize_api_path(parsed.path)
 
         try:
-            if path in _GET_ONLY_API_ROUTES or path.startswith("/api/presets/") or path == "/" or path.startswith("/static/"):
+            if (
+                path not in _POST_ONLY_API_ROUTES
+                and (
+                    path in _GET_ONLY_API_ROUTES
+                    or path.startswith("/api/presets/")
+                    or path == "/"
+                    or path.startswith("/static/")
+                )
+            ):
                 self._send_error_envelope(
                     HTTPStatus.METHOD_NOT_ALLOWED,
                     f"Method POST is not allowed for {path}; use GET.",
@@ -3063,6 +3571,32 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     manifest = _extract_manifest(payload)
                     audit_res = self.studio_server.backend.audit_manifest(manifest)
                 self._send_json(HTTPStatus.OK, {"audit": audit_res})
+                return
+
+            if path == "/api/rebalance":
+                manifest = _extract_manifest(payload)
+                raw_ratio = payload.get("target_ratio")
+                raw_swaps = payload.get("max_swaps", 4)
+                if raw_swaps is None or raw_swaps == "":
+                    raw_swaps = 4
+                rb_res = self.studio_server.backend.rebalance_manifest(
+                    manifest,
+                    target_ratio=raw_ratio,
+                    max_swaps=raw_swaps,
+                )
+                self._send_json(HTTPStatus.OK, rb_res)
+                return
+
+            if path == "/api/presets/save":
+                raw_key = payload.get("key")
+                manifest = _extract_manifest(payload)
+                overwrite = bool(payload.get("overwrite", False))
+                save_res = self.studio_server.backend.save_custom_preset(
+                    raw_key,
+                    manifest,
+                    overwrite=overwrite,
+                )
+                self._send_json(HTTPStatus.OK, save_res)
                 return
 
             if path == "/api/diff":

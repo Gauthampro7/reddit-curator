@@ -952,6 +952,127 @@ class TestEngineEdgeCasesAndHardening(unittest.TestCase):
         for r in results[1:]:
             self.assertEqual(r, results[0])
 
+    def test_rebalance_manifest_improves_drifted_and_dominant_presets_deterministically(self) -> None:
+        import copy
+        from rcurator.analytics import rebalance_manifest
+
+        for preset_name in ("systems_engineering", "data_engineering_analytics"):
+            raw = json.loads((PRESETS_DIR / f"{preset_name}.json").read_text(encoding="utf-8"))
+            snapshot = copy.deepcopy(raw)
+            res1 = rebalance_manifest(raw, self.ontology, max_swaps=4)
+            res2 = rebalance_manifest(raw, self.ontology, max_swaps=4)
+
+            # Input must never be mutated, and output must be 100% deterministic
+            self.assertEqual(raw, snapshot)
+            self.assertEqual(res1, res2)
+
+            self.assertTrue(res1["improved"], preset_name)
+            self.assertGreater(res1["score_delta"], 0.0)
+            self.assertLess(res1["drift_delta"], 0.0)
+            self.assertGreaterEqual(len(res1["changes"]), 1)
+            self.assertLessEqual(len(res1["changes"]), 4)
+
+            # Invariants: all 3 pillars non-empty, no duplicate Tier 1 subreddits
+            after = res1["after"]
+            for cat in CATEGORIES:
+                self.assertGreaterEqual(after["pillar_counts"][cat], 1)
+            tier1 = (
+                res1["manifest"]["anchor_subreddits"]
+                + res1["manifest"]["domain_priming_subreddits"]
+            )
+            names_lower = [s["name"].lower() for s in tier1]
+            self.assertEqual(len(names_lower), len(set(names_lower)))
+
+            # Every change entry matches documented schema
+            for ch in res1["changes"]:
+                self.assertIn(ch["action"], ("add", "swap", "demote_to_custom_feed"))
+                self.assertIn("removed", ch)
+                self.assertIn("added", ch)
+                self.assertIn(ch["category"], CATEGORIES)
+                self.assertTrue(ch["reason"])
+
+    def test_rebalance_manifest_missing_pillar_healthy_custom_and_invalid_inputs(self) -> None:
+        import math
+        from rcurator.analytics import rebalance_manifest
+
+        # 1. Missing cognitive_curiosity pillar (with 1 sub in each existing pillar) -> restores via 'add'
+        missing_pillar = {
+            "name": "Missing Pillar Diet",
+            "anchor_subreddits": [{"name": "unixporn", "category": "aesthetic_leisure"}],
+            "domain_priming_subreddits": [
+                {"name": "kernel", "category": "domain_priming"},
+            ],
+            "custom_feeds": [],
+        }
+        res_add = rebalance_manifest(missing_pillar, self.ontology, max_swaps=3)
+        self.assertTrue(res_add["improved"])
+        self.assertGreaterEqual(res_add["after"]["pillar_counts"]["cognitive_curiosity"], 1)
+        self.assertTrue(any(c["action"] == "add" for c in res_add["changes"]))
+
+        # 2. Already-healthy manifest short-circuits without churn
+        healthy_manifest = self.generator.generate(["rust compilers ebpf"], tier1_count=18)
+        res_healthy = rebalance_manifest(healthy_manifest, self.ontology, max_swaps=4)
+        self.assertIsInstance(res_healthy["improved"], bool)
+        self.assertGreaterEqual(res_healthy["score_delta"], 0.0)
+        if not res_healthy["improved"]:
+            self.assertEqual(res_healthy["changes"], [])
+
+        # 3. Mostly non-ontology custom manifest (each <=25% share) preserves custom subs and emits warning
+        custom_manifest = {
+            "name": "Custom Gardening Diet",
+            "anchor_subreddits": [
+                {"name": "custom_garden_1", "category": "aesthetic_leisure"},
+                {"name": "custom_garden_2", "category": "aesthetic_leisure"},
+                {"name": "custom_garden_3", "category": "cognitive_curiosity"},
+                {"name": "custom_garden_4", "category": "cognitive_curiosity"},
+            ],
+            "domain_priming_subreddits": [
+                {"name": "custom_garden_5", "category": "domain_priming"},
+            ],
+            "custom_feeds": [],
+        }
+        res_custom = rebalance_manifest(custom_manifest, self.ontology, max_swaps=2)
+        self.assertTrue(any("non-ontology" in w for w in res_custom["warnings"]))
+        custom_t1 = {
+            s["name"]
+            for s in res_custom["manifest"]["anchor_subreddits"]
+            + res_custom["manifest"]["domain_priming_subreddits"]
+        }
+        self.assertTrue(
+            {"custom_garden_1", "custom_garden_2", "custom_garden_3", "custom_garden_4", "custom_garden_5"}.issubset(custom_t1)
+        )
+
+        # 4. Invalid / NaN target_ratio falls back cleanly with warning and finite deltas
+        res_nan = rebalance_manifest(
+            missing_pillar,
+            self.ontology,
+            target_ratio=(float("nan"), 35, 25),
+            max_swaps=2,
+        )
+        self.assertTrue(any("Invalid target_ratio" in w for w in res_nan["warnings"]))
+        self.assertTrue(math.isfinite(res_nan["score_delta"]))
+        self.assertTrue(math.isfinite(res_nan["drift_delta"]))
+
+        # 5. max_swaps=0 returns unchanged manifest
+        res_zero = rebalance_manifest(missing_pillar, self.ontology, max_swaps=0)
+        self.assertFalse(res_zero["improved"])
+        self.assertEqual(res_zero["changes"], [])
+
+        # 6. Accepts raw list of SubredditRecord / dicts as ontology_records
+        res_seq = rebalance_manifest(
+            missing_pillar,
+            ontology_records=self.ontology.all_subreddits()[:40],
+            max_swaps=1,
+        )
+        self.assertIn("manifest", res_seq)
+
+        # 7. Invalid manifest / max_swaps raise ValueError
+        with self.assertRaises(ValueError):
+            rebalance_manifest("not-a-dict")  # type: ignore[arg-type]
+        for bad_swaps in (-1, True, "two"):
+            with self.assertRaises(ValueError):
+                rebalance_manifest(missing_pillar, self.ontology, max_swaps=bad_swaps)  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()

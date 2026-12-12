@@ -31,9 +31,11 @@
         <button id="btn-mode-advanced" type="button" class="mode-btn" aria-pressed="false">Advanced</button>
       </div>
       <button id="btn-theme-toggle" type="button" class="btn btn-secondary btn-sm" aria-pressed="false" title="Switch between Light and Dark theme">Dark Mode</button>
-      <button id="btn-about" type="button" class="btn btn-secondary btn-sm" aria-pressed="false" title="Why Reverse Passive Marketing works (?)">About &amp; Philosophy</button>
-      <button id="pill-cdp" type="button" class="status-pill status-off adv-only" title="Click to inspect browser CDP connection">CDP: offline</button>
-      <button id="pill-auth" type="button" class="status-pill status-off" title="Click to check Reddit connection">Reddit: disconnected</button>
+      <button id="btn-doctor" type="button" class="btn btn-secondary btn-sm" aria-pressed="false" title="Run environment & browser diagnostics">Doctor</button>
+      <button id="btn-about" type="button" class="btn btn-secondary btn-sm" aria-pressed="false" title="Why Reverse Passive Marketing works">About &amp; Philosophy</button>
+      <button id="btn-shortcuts" type="button" class="btn btn-ghost btn-sm" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
+      <button id="pill-cdp" type="button" class="status-pill status-off adv-only" title="Click to open System Doctor diagnostics">CDP: offline</button>
+      <button id="pill-auth" type="button" class="status-pill status-off" title="Click to open System Doctor diagnostics">Reddit: disconnected</button>
       <span id="pill-ontology" class="status-pill status-info adv-only">Ontology: --</span>
       <input id="import-manifest-input" type="file" accept=".json,application/json" hidden>
       <button id="btn-import-manifest" type="button" class="btn btn-secondary btn-sm adv-only" title="Open custom preset or manifest JSON (Ctrl+O)">Open JSON</button>
@@ -45,6 +47,7 @@
     <div class="active-bar-left">
       <span class="mono-label">ACTIVE MANIFEST</span>
       <strong id="active-manifest-name">No manifest loaded</strong>
+      <span id="active-dirty-badge" class="badge badge-dom hidden">Unsaved</span>
       <span id="active-manifest-counts" class="muted-mono">0 tier-1 · 0 custom feeds</span>
     </div>
     <div class="active-bar-actions">
@@ -62,7 +65,7 @@
       <span class="tab-key">2</span> Explainability &amp; Graph
     </button>
     <button id="tab-gallery" class="tab-btn" role="tab" aria-selected="false" aria-controls="view-gallery" data-tab="gallery">
-      <span class="tab-key">3</span> 17-Preset Gallery &amp; Mixer
+      <span class="tab-key">3</span> Preset Gallery &amp; Mixer
     </button>
     <button id="tab-analytics" class="tab-btn" role="tab" aria-selected="false" aria-controls="view-analytics" data-tab="analytics">
       <span class="tab-key">4</span> Diet Health &amp; Entropy
@@ -99,6 +102,7 @@
         <div id="easy-import-feedback" class="easy-banner hidden" role="status" aria-live="polite"></div>
         <div class="toolbar">
           <input id="easy-preset-search" class="input input-sm" type="search" placeholder="Search topic packs...">
+          <div id="easy-source-chips" class="chip-row chip-row-inline" role="group" aria-label="Filter topic packs by source"></div>
           <div id="easy-category-chips" class="chip-row chip-row-inline" role="group" aria-label="Filter topic packs by category"></div>
         </div>
         <div id="easy-preset-grid" class="easy-preset-grid" aria-live="polite"></div>
@@ -258,8 +262,14 @@
     <section id="view-inspector" class="view" role="tabpanel" aria-labelledby="tab-inspector" aria-label="Explainability and Knowledge Graph Inspector" hidden>
       <article class="panel">
         <div class="panel-head">
-          <h2>Explainability &amp; Knowledge Graph Inspector</h2>
           <div class="action-row-tight">
+            <h2>Explainability &amp; Knowledge Graph Inspector</h2>
+            <span id="inspector-dirty-badge" class="badge badge-dom hidden">Unsaved changes</span>
+          </div>
+          <div class="action-row-tight">
+            <button id="btn-inspector-undo" type="button" class="btn btn-ghost btn-sm" disabled title="Undo last edit (Ctrl+Z)">Undo</button>
+            <button id="btn-inspector-redo" type="button" class="btn btn-ghost btn-sm" disabled title="Redo last edit (Ctrl+Shift+Z)">Redo</button>
+            <button id="btn-inspector-save-preset" type="button" class="btn btn-secondary btn-sm hidden" title="Save active manifest to custom_presets/">Save as Custom Preset</button>
             <button id="btn-inspector-reset" type="button" class="btn btn-ghost btn-sm hidden">Reset to Original Preset</button>
             <div id="inspector-algo-badge" class="badge">Awaiting manifest</div>
           </div>
@@ -311,9 +321,13 @@
       <div class="grid-gallery">
         <article class="panel">
           <div class="panel-head">
-            <h2>17 Domain Presets</h2>
+            <div class="action-row-tight">
+              <h2>Preset Gallery</h2>
+              <span id="gallery-count-badge" class="badge badge-accent">0 Presets</span>
+            </div>
             <input id="gallery-search" class="input input-sm" type="search" placeholder="Search presets...">
           </div>
+          <div id="gallery-source-chips" class="chip-row" role="group" aria-label="Filter gallery presets by source"></div>
           <div id="gallery-category-chips" class="chip-row" role="group" aria-label="Filter gallery presets by category"></div>
           <div id="preset-gallery-grid" class="preset-grid mt-sm"></div>
         </article>
@@ -348,11 +362,13 @@
           <h2>Diet Health &amp; Shannon Entropy Auditor</h2>
           <div class="action-row-tight">
             <span id="analytics-target-badge" class="badge badge-dom">Target 40/35/25</span>
+            <button id="btn-rebalance-analytics" type="button" class="btn btn-secondary btn-sm">Auto-Rebalance Diet</button>
             <button id="btn-audit-manifest" type="button" class="btn btn-primary btn-sm">Audit Active Manifest</button>
             <button id="btn-audit-live" type="button" class="btn btn-secondary btn-sm">Audit Live Account</button>
           </div>
         </div>
         <div id="analytics-status-banner" class="easy-banner hidden" role="status" aria-live="polite"></div>
+        <div id="analytics-rebalance-box" class="rebalance-box hidden" aria-live="polite"></div>
 
         <div class="analytics-top">
           <div class="chart-card">
@@ -434,7 +450,9 @@
             <button id="btn-diff" type="button" class="btn btn-secondary">Preview Diff</button>
             <button id="btn-sync-dry" type="button" class="btn btn-ghost">Dry-Run Sync</button>
             <button id="btn-sync-live" type="button" class="btn btn-primary">One-Shot Sync</button>
+            <button id="btn-copy-cli" type="button" class="btn btn-ghost btn-sm" title="Copy equivalent reddit_curator.py CLI command">Copy CLI Command</button>
           </div>
+          <div id="cli-command-preview" class="cli-preview hidden" aria-live="polite"></div>
           <div id="diff-preview-box" class="diff-box" aria-live="polite"></div>
         </article>
       </div>
@@ -516,6 +534,81 @@
       <div class="action-row">
         <button id="btn-confirm-proceed" type="button" class="btn btn-danger">Confirm</button>
         <button id="btn-confirm-cancel" type="button" class="btn btn-secondary">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- SYSTEM DOCTOR DRAWER -->
+  <div id="studio-doctor-modal" class="drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="doctor-modal-title">
+    <div class="drawer-panel panel">
+      <div class="panel-head">
+        <div class="action-row-tight">
+          <h2 id="doctor-modal-title">System Doctor</h2>
+          <span id="doctor-status-badge" class="badge">Checking...</span>
+        </div>
+        <button id="btn-doctor-close" type="button" class="btn btn-ghost btn-sm" aria-label="Close System Doctor">×</button>
+      </div>
+      <p class="panel-desc">Read-only environment, browser CDP, ontology, and snapshot diagnostics.</p>
+      <div id="doctor-hints-box" class="easy-banner hidden" aria-live="polite"></div>
+      <div id="doctor-checks-list" class="doctor-checks-list" aria-live="polite"></div>
+      <div class="action-row mt-sm">
+        <button id="btn-doctor-rerun" type="button" class="btn btn-secondary">Re-run Diagnostics</button>
+        <button id="btn-doctor-launch" type="button" class="btn btn-primary">Launch Browser</button>
+        <button id="btn-doctor-close-footer" type="button" class="btn btn-ghost">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- SAVE AS CUSTOM PRESET MODAL -->
+  <div id="studio-save-preset-modal" class="confirm-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="save-preset-title">
+    <div class="confirm-dialog panel">
+      <div class="panel-head">
+        <h2 id="save-preset-title" class="confirm-title">Save as Custom Preset</h2>
+        <button id="btn-save-preset-close" type="button" class="btn btn-ghost btn-sm" aria-label="Close Save Preset dialog">×</button>
+      </div>
+      <p class="panel-desc">Saves your active manifest to <code>custom_presets/</code> so it appears alongside built-in presets in Easy Mode and Gallery.</p>
+      <div class="field-group">
+        <label class="field-label" for="input-save-preset-key">Preset Slug Key</label>
+        <input id="input-save-preset-key" class="input" type="text" placeholder="e.g. my_fedora_systems" autocomplete="off">
+        <div class="field-hint">Lowercase letters, numbers, underscores, or hyphens (2–49 chars). Built-in keys cannot be overwritten.</div>
+      </div>
+      <div class="field-group">
+        <label class="field-label" for="input-save-preset-name">Display Name</label>
+        <input id="input-save-preset-name" class="input" type="text" placeholder="e.g. My Fedora Systems Diet" autocomplete="off">
+      </div>
+      <label class="checkbox-row">
+        <input id="check-save-preset-overwrite" type="checkbox">
+        <span>Overwrite existing custom preset if slug already exists</span>
+      </label>
+      <div id="save-preset-error" class="field-hint field-error hidden" role="alert"></div>
+      <div class="action-row mt-sm">
+        <button id="btn-save-preset-submit" type="button" class="btn btn-primary">Save Custom Preset</button>
+        <button id="btn-save-preset-cancel" type="button" class="btn btn-secondary">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- KEYBOARD SHORTCUTS MODAL -->
+  <div id="studio-shortcuts-modal" class="confirm-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="shortcuts-modal-title">
+    <div class="confirm-dialog panel shortcuts-dialog">
+      <div class="panel-head">
+        <h2 id="shortcuts-modal-title" class="confirm-title">Keyboard Shortcuts</h2>
+        <button id="btn-shortcuts-close" type="button" class="btn btn-ghost btn-sm" aria-label="Close Keyboard Shortcuts">×</button>
+      </div>
+      <p class="panel-desc">Navigate and edit manifests faster from the keyboard.</p>
+      <div class="shortcuts-grid">
+        <div class="shortcut-row"><kbd class="kbd">?</kbd><span>Open / close Keyboard Shortcuts</span></div>
+        <div class="shortcut-row"><kbd class="kbd">1</kbd> – <kbd class="kbd">5</kbd><span>Switch Advanced Mode tabs</span></div>
+        <div class="shortcut-row"><kbd class="kbd">/</kbd><span>Focus search input in current view</span></div>
+        <div class="shortcut-row"><kbd class="kbd">Ctrl+Z</kbd><span>Undo manifest edit</span></div>
+        <div class="shortcut-row"><kbd class="kbd">Ctrl+Shift+Z</kbd><span>Redo manifest edit</span></div>
+        <div class="shortcut-row"><kbd class="kbd">Ctrl+O</kbd><span>Open Custom JSON manifest</span></div>
+        <div class="shortcut-row"><kbd class="kbd">Ctrl+E</kbd><span>Export active manifest JSON</span></div>
+        <div class="shortcut-row"><kbd class="kbd">Esc</kbd><span>Close active modal, drawer, or About view</span></div>
+      </div>
+      <div class="action-row mt-sm">
+        <button id="btn-shortcuts-about" type="button" class="btn btn-ghost btn-sm">Open About &amp; Philosophy</button>
+        <button id="btn-shortcuts-done" type="button" class="btn btn-secondary btn-sm">Close</button>
       </div>
     </div>
   </div>

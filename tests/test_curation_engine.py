@@ -670,6 +670,70 @@ class TestAuditorAndPresetMixer(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             self.mixer.mix({"nonexistent_preset_xyz": 1.0})
 
+    def test_auto_preset_generator_reuses_base_scorers_deterministically(self) -> None:
+        gen = AutoPresetGenerator(self.ontology)
+        self.assertIsNone(gen._base_lexical_scorer)
+        first = gen.generate(["rust compilers llvm ebpf"], target_ratio=(40, 35, 25), tier1_count=18)
+        lex_ref = gen._base_lexical_scorer
+        ppr_ref = gen._base_ppr_scorer
+        self.assertIsNotNone(lex_ref)
+        self.assertIsNotNone(ppr_ref)
+
+        second = gen.generate(["rust compilers llvm ebpf"], target_ratio=(40, 35, 25), tier1_count=18)
+        self.assertIs(gen._base_lexical_scorer, lex_ref)
+        self.assertIs(gen._base_ppr_scorer, ppr_ref)
+        self.assertEqual(first, second)
+
+        # Online candidate extension must not mutate cached base ontology scorers
+        extended = gen.generate(
+            ["rust compilers llvm ebpf"],
+            target_ratio=(40, 35, 25),
+            tier1_count=18,
+            online_candidates=[
+                {
+                    "name": "CustomOnlineCompilerLab",
+                    "title": "Compiler Research",
+                    "public_description": "LLVM MLIR Rust compilers",
+                    "subscribers": 8000,
+                    "over18": False,
+                }
+            ],
+        )
+        self.assertIs(gen._base_lexical_scorer, lex_ref)
+        self.assertEqual(len(gen.ontology), 292)
+        self.assertEqual(extended["version"], "2.0.0")
+
+    def test_velocity_optimizer_outperforms_naive_topk_baseline(self) -> None:
+        gen = AutoPresetGenerator(self.ontology)
+        query = "pytorch transformers cuda triton quantization llama.cpp mlops"
+        optimized = gen.generate([query], target_ratio=(40, 35, 25), tier1_count=18)
+        opt_health = optimized["curation_provenance"]["diet_health"]
+
+        # Naive Top-18 by fused relevance ignoring velocity simplex constraints
+        lex = LexicalScorer(self.ontology)
+        lres = lex.score([{"term": t, "weight": 1.0, "source_type": "query"} for t in query.split()])
+        gres = BipartitePPRScorer(self.ontology, lex).score(lres)
+        top18_naive = [
+            name
+            for name, _ in sorted(
+                gres.fused_relevance.items(), key=lambda kv: (-kv[1], kv[0])
+            )[:18]
+        ]
+        naive_health = self.auditor.audit_live(top18_naive, target_ratio=(40, 35, 25))
+
+        self.assertLess(
+            opt_health["golden_ratio_tvd_drift"],
+            naive_health["golden_ratio_tvd_drift"],
+        )
+        self.assertGreater(
+            opt_health["golden_ratio_fidelity_score"],
+            naive_health["golden_ratio_fidelity_score"] + 25.0,
+        )
+        self.assertGreater(
+            opt_health["composite_health_score"],
+            naive_health["composite_health_score"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

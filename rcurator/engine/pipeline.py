@@ -114,6 +114,23 @@ class AutoPresetGenerator:
 
     def __init__(self, ontology: OntologyRepository | None = None) -> None:
         self.ontology = ontology or OntologyRepository.load()
+        self._base_lexical_scorer: LexicalScorer | None = None
+        self._base_ppr_scorer: BipartitePPRScorer | None = None
+        self._base_optimizer: GoldenRatioOptimizer | None = None
+
+    def _get_base_components(
+        self,
+    ) -> tuple[LexicalScorer, BipartitePPRScorer, GoldenRatioOptimizer]:
+        """Lazily build and cache immutable base-ontology index, graph, and optimizer."""
+        if self._base_lexical_scorer is None:
+            self._base_lexical_scorer = LexicalScorer(self.ontology)
+        if self._base_ppr_scorer is None:
+            self._base_ppr_scorer = BipartitePPRScorer(
+                self.ontology, self._base_lexical_scorer
+            )
+        if self._base_optimizer is None:
+            self._base_optimizer = GoldenRatioOptimizer(self.ontology)
+        return self._base_lexical_scorer, self._base_ppr_scorer, self._base_optimizer
 
     def generate(
         self,
@@ -124,20 +141,18 @@ class AutoPresetGenerator:
         online_candidates: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         extra_records = _build_online_records(online_candidates, self.ontology)
-        working_ont = (
-            self.ontology.extend_with(extra_records)
-            if extra_records
-            else self.ontology
-        )
+        if extra_records:
+            working_ont = self.ontology.extend_with(extra_records)
+            lexical_scorer = LexicalScorer(working_ont)
+            ppr_scorer = BipartitePPRScorer(working_ont, lexical_scorer)
+            optimizer = GoldenRatioOptimizer(working_ont)
+        else:
+            working_ont = self.ontology
+            lexical_scorer, ppr_scorer, optimizer = self._get_base_components()
 
         norm_evidences = _normalize_evidences(evidences, working_ont.known_phrases)
-        lexical_scorer = LexicalScorer(working_ont)
         lexical_res = lexical_scorer.score(norm_evidences)
-
-        ppr_scorer = BipartitePPRScorer(working_ont, lexical_scorer)
         graph_res = ppr_scorer.score(lexical_res)
-
-        optimizer = GoldenRatioOptimizer(working_ont)
         opt_res = optimizer.optimize(
             fused_relevance=graph_res.fused_relevance,
             lexical_scores=lexical_res.lexical_scores,
